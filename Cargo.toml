@@ -35,23 +35,23 @@ authors = [
 
 [workspace.dependencies]
 # Internal crates
-automerge_subduction_wasm = { version = "0.22.0", path = "automerge_subduction_wasm", default-features = false }
-sedimentree_core = { version = "0.17.0", path = "sedimentree_core", default-features = false }
-sedimentree_fs_storage = { version = "0.15.0", path = "sedimentree_fs_storage" }
-sedimentree_wasm = { version = "0.20.0", path = "sedimentree_wasm" }
-subduction_core = { version = "0.21.0", path = "subduction_core", default-features = false }
-subduction_crypto = { version = "0.12.0", path = "subduction_crypto", default-features = false }
-subduction_ephemeral = { version = "0.11.0", path = "subduction_ephemeral", default-features = false }
-subduction_http_longpoll = { version = "0.14.0", path = "subduction_http_longpoll", default-features = false }
-subduction_hyper = { version = "0.4.0", path = "subduction_hyper", default-features = false }
-subduction_iroh = { version = "0.13.0", path = "subduction_iroh" }
-subduction_keyhive = { version = "0.13.0", path = "subduction_keyhive" }
-subduction_redb_storage = { version = "0.5.0", path = "subduction_redb_storage" }
-subduction_tokio = { version = "0.1.0", path = "subduction_tokio" }
+automerge_subduction_wasm = { version = "0.23.0", path = "automerge_subduction_wasm", default-features = false }
+sedimentree_core = { version = "0.18.0", path = "sedimentree_core", default-features = false }
+sedimentree_fs_storage = { version = "0.16.0", path = "sedimentree_fs_storage" }
+sedimentree_wasm = { version = "0.21.0", path = "sedimentree_wasm" }
+subduction_core = { version = "0.22.0", path = "subduction_core", default-features = false }
+subduction_crypto = { version = "0.13.0", path = "subduction_crypto", default-features = false }
+subduction_ephemeral = { version = "0.12.0", path = "subduction_ephemeral", default-features = false }
+subduction_http_longpoll = { version = "0.15.0", path = "subduction_http_longpoll", default-features = false }
+subduction_hyper = { version = "0.5.0", path = "subduction_hyper", default-features = false }
+subduction_iroh = { version = "0.14.0", path = "subduction_iroh" }
+subduction_keyhive = { version = "0.14.0", path = "subduction_keyhive" }
+subduction_redb_storage = { version = "0.6.0", path = "subduction_redb_storage" }
+subduction_tokio = { version = "0.2.0", path = "subduction_tokio" }
 subduction_veilid = { version = "0.1.0", path = "subduction_veilid" }
-subduction_wasm = { version = "0.27.0", path = "subduction_wasm" }
-subduction_wasm_bootstrap = { version = "0.4.0", path = "subduction_wasm_bootstrap" }
-subduction_websocket = { version = "0.15.0", path = "subduction_websocket", default-features = false }
+subduction_wasm = { version = "0.28.0", path = "subduction_wasm" }
+subduction_wasm_bootstrap = { version = "0.5.0", path = "subduction_wasm_bootstrap" }
+subduction_websocket = { version = "0.16.0", path = "subduction_websocket", default-features = false }
 
 # External crates
 ahash = "0.8"
@@ -78,7 +78,7 @@ criterion_pprof = { package = "pprof", version = "0.15", default-features = fals
   "flamegraph",
 ] }
 dhat = "0.3"
-ed25519-dalek = { version = "2.1", default-features = false }
+ed25519-dalek = { version = "3.0", default-features = false }
 event-listener = { version = "5.4", default-features = false }
 eyre = "0.6"
 future_form = "0.3.0"
@@ -99,8 +99,12 @@ iroh = "1.0"
 hyper = { version = "1.6", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 js-sys = { version = "=0.3.98", default-features = false }
-keyhive_core = "0.7.0"
-keyhive_crypto = "0.2.1"
+keyhive_codec = { version = "0.1.0", default-features = false }
+keyhive_content = { version = "0.5.0", default-features = false }
+keyhive_core = "0.13.0"
+keyhive_crypto = { version = "0.7.0", default-features = false }
+keyline = { version = "0.5.0", default-features = false }
+keyline_memory = { version = "0.5.0", default-features = false }
 metrics = "0.24.6"
 metrics-exporter-prometheus = "0.18.3"
 metrics-process = "2.0"
@@ -108,14 +112,12 @@ metrics-util = "0.20.4"
 nix = { version = "0.29", features = ["fs"] }
 nonempty = { version = "0.12.0", default-features = false }
 num-bigint = { version = "0.4.6", default-features = false }
-rand = { version = "0.8.5", default-features = false }
+postcard = { version = "1.1", default-features = false }
+rand = { version = "0.10.4", default-features = false }
 rayon = "1.11"
 redb = "4.1"
 reqwest = { version = "0.13.4", default-features = false }
 serde = { version = "1.0", default-features = false }
-serde_bytes = { version = "0.11.10", default-features = false, features = [
-  "alloc",
-] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 sha1 = { version = "0.10", default-features = false }
 siphasher = { version = "1.0", default-features = false }

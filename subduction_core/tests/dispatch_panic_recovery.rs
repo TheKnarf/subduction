@@ -22,6 +22,7 @@ use std::sync::{
 };
 
 use future_form::Sendable;
+use futures::future::BoxFuture;
 use sedimentree_core::{depth::CountLeadingZeroBytes, id::SedimentreeId};
 use subduction_core::{
     authenticated::Authenticated,
@@ -29,6 +30,7 @@ use subduction_core::{
         message::SyncMessage,
         test_utils::{ChannelMockConnection, InstantTimeout, TokioSpawn, test_signer},
     },
+    effects::config::Config,
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
@@ -36,11 +38,16 @@ use subduction_core::{
     storage::memory::MemoryStorage,
     subduction::builder::SubductionBuilder,
 };
+use subduction_crypto::signer::memory::MemorySigner;
 use testresult::TestResult;
 
 type Conn = ChannelMockConnection<SyncMessage>;
-type InnerHandler =
-    SyncHandler<Sendable, MemoryStorage, Conn, OpenPolicy, CountLeadingZeroBytes, TokioSpawn>;
+type InnerHandler = SyncHandler<
+    Sendable,
+    Config<MemoryStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn>,
+    Conn,
+    CountLeadingZeroBytes,
+>;
 
 /// The sedimentree id whose `HeadsUpdate` makes the handler panic.
 const POISON_ID: SedimentreeId = SedimentreeId::new([0xFFu8; 32]);
@@ -73,6 +80,13 @@ impl subduction_core::handler::Handler<Sendable, Conn> for PanicHandler {
         })
     }
 
+    fn on_peer_connect(
+        &self,
+        peer: PeerId,
+    ) -> <Sendable as future_form::FutureForm>::Future<'_, ()> {
+        self.inner.on_peer_connect(peer)
+    }
+
     fn on_peer_disconnect(
         &self,
         peer: PeerId,
@@ -81,9 +95,14 @@ impl subduction_core::handler::Handler<Sendable, Conn> for PanicHandler {
     }
 }
 
-impl RemoteHeadsNotifier for PanicHandler {
-    fn notify_remote_heads(&self, id: SedimentreeId, peer: PeerId, heads: RemoteHeads) {
-        self.inner.notify_remote_heads(id, peer, heads);
+impl RemoteHeadsNotifier<Sendable> for PanicHandler {
+    fn notify_remote_heads(
+        &self,
+        id: SedimentreeId,
+        peer: PeerId,
+        heads: RemoteHeads,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.inner.notify_remote_heads(id, peer, heads).await })
     }
 }
 

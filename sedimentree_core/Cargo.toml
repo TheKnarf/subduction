@@ -1,6 +1,6 @@
 [package]
 name = "sedimentree_core"
-version = "0.17.0"
+version = "0.18.0"
 description = "Sedimentree: a hash-linked CRDT storage structure with fragments, commits, and content-addressed blobs"
 
 authors.workspace = true
@@ -33,12 +33,12 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 arbitrary = { workspace = true, optional = false, features = ["derive"] }
-bincode = { workspace = true }
 bolero = { workspace = true, features = ["arbitrary"] }
 ciborium = { workspace = true }
 criterion = { workspace = true }
 criterion_pprof = { workspace = true }
 dhat = { workspace = true }
+postcard = { workspace = true, features = ["alloc"] }
 sedimentree_core = { path = ".", features = [
   "bolero",
   "getrandom",
@@ -68,7 +68,7 @@ std = [
   "thiserror/std",
   "tracing/std",
 ]
-test_utils = ["std", "arbitrary", "dep:rand", "rand/small_rng"]
+test_utils = ["std", "arbitrary", "dep:rand"]
 
 [lints]
 workspace = true

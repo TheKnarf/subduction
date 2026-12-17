@@ -37,6 +37,7 @@ use sedimentree_core::{
 use subduction_core::{
     authenticated::{Authenticated, Direction},
     connection::test_utils::{ChannelTransport, InstantTimeout, TokioSpawn},
+    effects::config::Config,
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
@@ -215,22 +216,11 @@ impl Storage<Sendable> for CallCountingStorage {
     }
 }
 
-type CountingSyncHandler =
-    SyncHandler<Sendable, CallCountingStorage, Conn, OpenPolicy, CountLeadingZeroBytes, TokioSpawn>;
+type Cfg = Config<CallCountingStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn>;
 
-type CountingSubduction = Arc<
-    Subduction<
-        'static,
-        Sendable,
-        CallCountingStorage,
-        Conn,
-        CountingSyncHandler,
-        OpenPolicy,
-        MemorySigner,
-        InstantTimeout,
-        TokioSpawn,
-    >,
->;
+type CountingSyncHandler = SyncHandler<Sendable, Cfg, Conn, CountLeadingZeroBytes>;
+
+type CountingSubduction = Arc<Subduction<'static, Sendable, Cfg, Conn, CountingSyncHandler>>;
 
 fn make_node(signer: MemorySigner, storage: CallCountingStorage) -> CountingSubduction {
     let (sd, _handler, listener, manager) = SubductionBuilder::new()
@@ -459,7 +449,7 @@ async fn cold_clone_of_resident_tree_uses_bulk_scan() -> TestResult {
 
 /// The slow path warms the cache: the first request for a tree that lives
 /// only in storage (not resident — e.g. after a restart) takes the
-/// bulk-scan slow path, and that scan installs the tree into the cache so
+/// bulk-scan slow path, and that scan populates the store with the tree so
 /// the *second* request takes the zero-bulk fast path.
 #[tokio::test]
 async fn slow_path_warms_cache_for_subsequent_requests() -> TestResult {

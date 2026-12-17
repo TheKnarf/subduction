@@ -2,18 +2,16 @@
 //!
 //! Dispatches [`CliWireMessage`] variants to the appropriate sub-handler:
 //!
-//! | Variant      | Handler                    |
-//! |--------------|----------------------------|
-//! | `Sync`       | [`SyncHandler`]            |
-//! | `Ephemeral`  | [`EphemeralHandler`]       |
-//! | `Keyhive`    | [`SendableKeyhiveHandler`] |
+//! | Variant      | Handler              |
+//! |--------------|----------------------|
+//! | `Sync`       | [`SyncHandler`]      |
+//! | `Ephemeral`  | [`EphemeralHandler`] |
+//! | `Keyhive`    | [`KeyhiveHandler`]   |
 
 use std::sync::Arc;
 
 use crate::{
-    keyhive::{CliConnKeyhiveAdapter, FsKeyhiveStorage},
-    policy::CliKeyhivePolicyHandle,
-    transport::UnifiedTransport,
+    keyhive::FsKeyhiveStorage, policy::CliKeyhivePolicyHandle, transport::UnifiedTransport,
     wire::CliWireMessage,
 };
 use future_form::Sendable;
@@ -22,6 +20,7 @@ use sedimentree_core::depth::CountLeadingZeroBytes;
 use subduction_core::{
     authenticated::Authenticated,
     connection::message::SyncMessage,
+    effects::config::Config,
     handler::{Handler, sync::SyncHandler},
     peer::id::PeerId,
     remote_heads::{RemoteHeads, RemoteHeadsNotifier},
@@ -29,12 +28,15 @@ use subduction_core::{
     subduction::error::{IoError, ListenError},
     transport::message::MessageTransport,
 };
+use subduction_crypto::signer::memory::MemorySigner;
 use subduction_ephemeral::{
     clock::std_clock::StdClock, handler::EphemeralHandler, policy::OpenEphemeralPolicy,
 };
-use subduction_keyhive::handler::{SendableKeyhiveHandler, SendableRuntimeProtocol};
+use subduction_keyhive::{
+    handler::KeyhiveHandler, refresh::RefreshOnIngest, runtime::SendableRuntimeKeyhive,
+};
 use subduction_redb_storage::RedbStorage;
-use subduction_websocket::tokio::TokioSpawn;
+use subduction_websocket::{timeout::FuturesTimerTimeout, tokio::TokioSpawn};
 
 /// The concrete connection type used by the CLI server.
 pub(crate) type CliConn = MessageTransport<UnifiedTransport>;
@@ -44,19 +46,22 @@ pub(crate) type CliEphemeralHandler =
     EphemeralHandler<Sendable, CliConn, OpenEphemeralPolicy, StdClock, TokioSpawn>;
 
 /// The concrete keyhive protocol type for the CLI server.
-pub(crate) type CliKeyhiveProtocol =
-    Arc<SendableRuntimeProtocol<CliConnKeyhiveAdapter, FsKeyhiveStorage>>;
-
-/// The concrete keyhive handler type for the CLI server.
-pub(crate) type CliKeyhiveHandler = SendableKeyhiveHandler<
-    CliConnKeyhiveAdapter,
+pub(crate) type CliKeyhiveProtocol = subduction_keyhive::handler::HandlerProtocol<
+    SendableRuntimeKeyhive,
     FsKeyhiveStorage,
     CliConn,
-    fn(Authenticated<CliConn, Sendable>) -> CliConnKeyhiveAdapter,
+    Sendable,
 >;
 
+/// The concrete keyhive handler type for the CLI server.
+///
+/// Its observer wakes the keyhive cache refresh whenever a frame changes
+/// keyhive.
+pub(crate) type CliKeyhiveHandler =
+    KeyhiveHandler<Sendable, SendableRuntimeKeyhive, FsKeyhiveStorage, CliConn, RefreshOnIngest>;
+
 /// Concrete `ListenError` for the CLI handler.
-type CliListenError = ListenError<Sendable, MetricsStorage<RedbStorage>, CliConn, CliWireMessage>;
+type CliListenError = ListenError<Sendable, CliStorage, CliConn, CliWireMessage>;
 
 /// Bundles the bounds the server's connection plumbing requires of a CLI
 /// handler, so [`CliHandler`] and [`CliHandlerOpenPolicy`] can be used
@@ -64,7 +69,7 @@ type CliListenError = ListenError<Sendable, MetricsStorage<RedbStorage>, CliConn
 /// repeating the full bound at every site.
 pub(crate) trait CliWireHandler:
     Handler<Sendable, CliConn, Message = CliWireMessage, HandlerError = CliListenError>
-    + RemoteHeadsNotifier
+    + RemoteHeadsNotifier<Sendable>
     + Send
     + Sync
     + 'static
@@ -73,24 +78,23 @@ pub(crate) trait CliWireHandler:
 
 impl<H> CliWireHandler for H where
     H: Handler<Sendable, CliConn, Message = CliWireMessage, HandlerError = CliListenError>
-        + RemoteHeadsNotifier
+        + RemoteHeadsNotifier<Sendable>
         + Send
         + Sync
         + 'static
 {
 }
 
+/// The storage backend the CLI server persists to.
+pub(crate) type CliStorage = MetricsStorage<RedbStorage>;
+
+/// The effects the CLI server node is built from.
+pub(crate) type CliEffects =
+    Config<CliStorage, CliKeyhivePolicyHandle, MemorySigner, FuturesTimerTimeout, TokioSpawn>;
+
 /// The concrete sync handler type for the CLI server.
-pub(crate) type CliSyncHandler = Arc<
-    SyncHandler<
-        Sendable,
-        MetricsStorage<RedbStorage>,
-        CliConn,
-        CliKeyhivePolicyHandle,
-        CountLeadingZeroBytes,
-        TokioSpawn,
-    >,
->;
+pub(crate) type CliSyncHandler =
+    Arc<SyncHandler<Sendable, CliEffects, CliConn, CountLeadingZeroBytes>>;
 
 /// Server handler with keyhive disabled: keyhive (SUK) wire messages are
 /// dropped and disconnects are not forwarded to keyhive. Used by `--auth open`
@@ -170,25 +174,25 @@ impl core::fmt::Debug for CliHandlerOpenPolicy {
     }
 }
 
-impl RemoteHeadsNotifier for CliHandler {
+impl RemoteHeadsNotifier<Sendable> for CliHandler {
     fn notify_remote_heads(
         &self,
         id: sedimentree_core::id::SedimentreeId,
         peer: PeerId,
         heads: RemoteHeads,
-    ) {
-        self.core.notify_remote_heads(id, peer, heads);
+    ) -> BoxFuture<'_, ()> {
+        self.core.notify_remote_heads(id, peer, heads)
     }
 }
 
-impl RemoteHeadsNotifier for CliHandlerOpenPolicy {
+impl RemoteHeadsNotifier<Sendable> for CliHandlerOpenPolicy {
     fn notify_remote_heads(
         &self,
         id: sedimentree_core::id::SedimentreeId,
         peer: PeerId,
         heads: RemoteHeads,
-    ) {
-        RemoteHeadsNotifier::notify_remote_heads(self.sync.as_ref(), id, peer, heads);
+    ) -> BoxFuture<'_, ()> {
+        RemoteHeadsNotifier::notify_remote_heads(self.sync.as_ref(), id, peer, heads)
     }
 }
 
@@ -217,6 +221,13 @@ impl Handler<Sendable, CliConn> for CliHandler {
                     Ok(())
                 }
             }
+        })
+    }
+
+    fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            Handler::<Sendable, CliConn>::on_peer_connect(&self.core, peer).await;
+            Handler::<Sendable, CliConn>::on_peer_connect(&self.keyhive, peer).await;
         })
     }
 
@@ -250,6 +261,13 @@ impl Handler<Sendable, CliConn> for CliHandlerOpenPolicy {
         })
     }
 
+    fn on_peer_connect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            Handler::<Sendable, CliConn>::on_peer_connect(self.sync.as_ref(), peer).await;
+            Handler::<Sendable, CliConn>::on_peer_connect(&self.ephemeral, peer).await;
+        })
+    }
+
     fn on_peer_disconnect(&self, peer: PeerId) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.disconnect_core(peer).await;
@@ -261,7 +279,7 @@ impl Handler<Sendable, CliConn> for CliHandlerOpenPolicy {
 fn convert_sync_listen_error(
     err: ListenError<
         Sendable,
-        MetricsStorage<RedbStorage>,
+        CliStorage,
         CliConn,
         subduction_core::connection::message::SyncMessage,
     >,

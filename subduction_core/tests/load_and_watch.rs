@@ -1,16 +1,42 @@
 //! Local-first loading and scoped peer barriers on the shared stored stream.
 #![allow(clippy::expect_used, clippy::panic)]
-mod stored_loading_support;
+mod load_and_watch_support;
 use futures::StreamExt;
 use sedimentree_core::{blob::Blob, id::SedimentreeId, loose_commit::id::CommitId};
 use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
     connection::test_utils::new_test_subduction,
-    stored::{LoadError, StoredEvent, StoredItem, StoredUpdates},
+    peer::id::PeerId,
     timeout::call::CallTimeout,
+    watch::{LoadError, PeerState, PeerSyncState, StoredItem, WatchEvent, WatchStream},
 };
-async fn next(stream: &mut StoredUpdates) -> StoredEvent {
-    tokio::time::timeout(Duration::from_secs(3), stream.next())
+// Ignore peer snapshots in legacy data-delivery assertions. Dedicated peer-state
+// tests consume the unfiltered stream and check snapshot ordering explicitly.
+async fn next_data(stream: &mut WatchStream) -> Option<Result<WatchEvent, LoadError>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(WatchEvent::PeerStates { .. })) => {}
+            event => return event,
+        }
+    }
+}
+fn is_synced(peers: &[PeerState], peer: PeerId) -> bool {
+    peers
+        .iter()
+        .any(|p| p.peer_id == peer && p.status == PeerSyncState::Synced)
+}
+// Data/round-order assertions ignore snapshots that only announce pending work.
+async fn next_progress(stream: &mut WatchStream) -> Option<Result<WatchEvent, LoadError>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(WatchEvent::PeerStates { peers }))
+                if !peers.iter().any(|p| p.status == PeerSyncState::Synced) => {}
+            event => return event,
+        }
+    }
+}
+async fn next(stream: &mut WatchStream) -> WatchEvent {
+    tokio::time::timeout(Duration::from_secs(3), next_progress(stream))
         .await
         .expect("event deadline")
         .expect("ongoing stream")
@@ -31,11 +57,11 @@ async fn cached_loading_uses_local_contents_without_peer_markers() {
     let mut stream = node.load_and_watch(id);
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::Item(StoredItem::Commit(_))
+        WatchEvent::Item(StoredItem::Commit(_))
     ));
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     node.store_fragment(
         id,
@@ -48,10 +74,13 @@ async fn cached_loading_uses_local_contents_without_peer_markers() {
     .expect("ongoing write");
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::Item(StoredItem::Fragment(_))
+        WatchEvent::Item(StoredItem::Fragment(_))
     ));
     node.shutdown();
-    assert!(matches!(stream.next().await, Some(Err(LoadError::Closed))));
+    assert!(matches!(
+        next_data(&mut stream).await,
+        Some(Err(LoadError::Closed))
+    ));
 }
 #[tokio::test]
 async fn collecting_fetch_distinguishes_metadata_identities_not_causal_heads_or_blob_bytes() {
@@ -105,14 +134,14 @@ async fn empty_storage_keeps_waiting_until_cancelled() {
     let mut stream = node.load_and_watch(SedimentreeId::new([21; 32]));
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), stream.next())
+        tokio::time::timeout(Duration::from_millis(30), next_data(&mut stream))
             .await
             .is_err()
     );
     stream.close();
-    assert!(stream.next().await.is_none());
+    assert!(next_data(&mut stream).await.is_none());
     node.shutdown();
 }

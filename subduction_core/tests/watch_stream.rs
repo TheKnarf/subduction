@@ -17,31 +17,23 @@ use subduction_core::{
             InstantTimeout, MockConnection, TokioSpawn, new_test_subduction, test_signer,
         },
     },
+    effects::config::Config,
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
-    stored::{LoadError, StoredEvent, StoredItem, StoredUpdates},
     subduction::Subduction,
+    watch::{LoadError, StoredItem, WatchEvent, WatchStream},
 };
 use subduction_crypto::{signed::Signed, signer::memory::MemorySigner};
+type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn>;
+
 type Node = Subduction<
     'static,
     Sendable,
-    MemoryStorage,
+    Cfg,
     MockConnection,
-    SyncHandler<
-        Sendable,
-        MemoryStorage,
-        MockConnection,
-        OpenPolicy,
-        CountLeadingZeroBytes,
-        TokioSpawn,
-    >,
-    OpenPolicy,
-    MemorySigner,
-    InstantTimeout,
-    TokioSpawn,
+    SyncHandler<Sendable, Cfg, MockConnection, CountLeadingZeroBytes>,
     CountLeadingZeroBytes,
 >;
 const ID: SedimentreeId = SedimentreeId::new([81; 32]);
@@ -61,21 +53,31 @@ async fn store(node: &Node, n: u64, size: usize) {
     .await
     .expect("store");
 }
-async fn next(stream: &mut StoredUpdates) -> StoredEvent {
-    tokio::time::timeout(Duration::from_secs(5), stream.next())
+// Ignore peer snapshots in legacy data-delivery assertions. Dedicated peer-state
+// tests consume the unfiltered stream and check snapshot ordering explicitly.
+async fn next_data(stream: &mut WatchStream) -> Option<Result<WatchEvent, LoadError>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(WatchEvent::PeerStates { .. })) => {}
+            event => return event,
+        }
+    }
+}
+async fn next(stream: &mut WatchStream) -> WatchEvent {
+    tokio::time::timeout(Duration::from_secs(5), next_data(stream))
         .await
         .expect("driver wake")
         .expect("ongoing stream")
         .expect("event")
 }
-async fn checked(stream: &mut StoredUpdates) -> usize {
+async fn checked(stream: &mut WatchStream) -> usize {
     let mut count = 0;
     loop {
         match next(stream).await {
-            StoredEvent::Item(_) => count += 1,
-            StoredEvent::StorageChecked => return count,
-            StoredEvent::RescanRequired => count = 0,
-            StoredEvent::PeerSynced { .. } => panic!("offline observation has no peers"),
+            WatchEvent::Item(_) => count += 1,
+            WatchEvent::StorageChecked => return count,
+            WatchEvent::RescanRequired => count = 0,
+            WatchEvent::PeerStates { .. } => unreachable!("filtered"),
         }
     }
 }
@@ -86,12 +88,12 @@ async fn catch_up_then_live_updates_share_one_ongoing_stream() {
     let mut stream = node.load_and_watch(ID);
     assert_eq!(checked(&mut stream).await, 1);
     store(&node, 2, 4).await;
-    let StoredEvent::Item(StoredItem::Commit(value)) = next(&mut stream).await else {
+    let WatchEvent::Item(StoredItem::Commit(value)) = next(&mut stream).await else {
         panic!("live commit")
     };
     assert_eq!(value.blob().as_slice(), &[1; 4]);
     assert!(
-        stream.next().now_or_never().is_none(),
+        next_data(&mut stream).now_or_never().is_none(),
         "markers do not end observation"
     );
 }
@@ -102,7 +104,7 @@ async fn empty_catch_up_does_not_register_storage_and_later_writes_arrive() {
     assert_eq!(checked(&mut stream).await, 0);
     assert!(node.get_commits(ID).await.is_none());
     store(&node, 1, 1).await;
-    assert!(matches!(next(&mut stream).await, StoredEvent::Item(_)));
+    assert!(matches!(next(&mut stream).await, WatchEvent::Item(_)));
 }
 #[tokio::test]
 async fn registration_before_scheduling_covers_an_immediate_write() {
@@ -112,9 +114,9 @@ async fn registration_before_scheduling_covers_an_immediate_write() {
     // Either initial replay or queued live delivery covers this write.
     loop {
         match next(&mut stream).await {
-            StoredEvent::Item(_) => break,
-            StoredEvent::StorageChecked | StoredEvent::RescanRequired => {}
-            StoredEvent::PeerSynced { .. } => panic!("no peer work"),
+            WatchEvent::Item(_) => break,
+            WatchEvent::StorageChecked | WatchEvent::RescanRequired => {}
+            WatchEvent::PeerStates { .. } => unreachable!("filtered"),
         }
     }
 }
@@ -152,17 +154,17 @@ async fn accepted_peer_response_items_use_the_same_stream() {
     )
     .await
     .expect("accepted response");
-    assert!(node.sedimentrees().get_cloned(&ID).await.is_none());
+    assert!(node.minimized_tree_store().get_cloned(ID).await.is_none());
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::Item(StoredItem::Commit(_))
+        WatchEvent::Item(StoredItem::Commit(_))
     ));
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::Item(StoredItem::Fragment(_))
+        WatchEvent::Item(StoredItem::Fragment(_))
     ));
     assert!(
-        node.sedimentrees().get_cloned(&ID).await.is_none(),
+        node.minimized_tree_store().get_cloned(ID).await.is_none(),
         "watchers receive both items without populating the tree cache"
     );
 }
@@ -175,11 +177,11 @@ async fn deletion_recovers_an_empty_view_and_keeps_watching() {
     node.remove_sedimentree(ID).await.expect("delete");
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::RescanRequired
+        WatchEvent::RescanRequired
     ));
     assert_eq!(checked(&mut stream).await, 0);
     store(&node, 2, 1).await;
-    assert!(matches!(next(&mut stream).await, StoredEvent::Item(_)));
+    assert!(matches!(next(&mut stream).await, WatchEvent::Item(_)));
 }
 #[tokio::test]
 async fn a_slow_consumer_recovers_after_count_overflow() {
@@ -192,9 +194,10 @@ async fn a_slow_consumer_recovers_after_count_overflow() {
     }
     loop {
         match next(&mut stream).await {
-            StoredEvent::RescanRequired => break,
-            StoredEvent::Item(_) => {}
-            StoredEvent::StorageChecked | StoredEvent::PeerSynced { .. } => {
+            WatchEvent::RescanRequired => break,
+            WatchEvent::Item(_) => {}
+            WatchEvent::PeerStates { .. } => unreachable!("filtered"),
+            WatchEvent::StorageChecked => {
                 panic!("recovery must precede its marker")
             }
         }
@@ -209,15 +212,15 @@ async fn oversized_live_items_recover_without_being_dropped_from_the_view() {
     store(&node, 1, 4 * 1024 * 1024 + 1).await;
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::RescanRequired
+        WatchEvent::RescanRequired
     ));
-    let StoredEvent::Item(StoredItem::Commit(value)) = next(&mut stream).await else {
+    let WatchEvent::Item(StoredItem::Commit(value)) = next(&mut stream).await else {
         panic!("snapshot allows large items")
     };
     assert_eq!(value.blob().as_slice().len(), 4 * 1024 * 1024 + 1);
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
 }
 #[tokio::test]
@@ -230,17 +233,20 @@ async fn explicit_close_is_local_to_one_watcher() {
     first.close();
     assert!(first.next().await.is_none());
     store(&node, 1, 1).await;
-    assert!(matches!(next(&mut second).await, StoredEvent::Item(_)));
+    assert!(matches!(next(&mut second).await, WatchEvent::Item(_)));
 }
 #[tokio::test]
 async fn shutdown_wakes_pending_reads_and_rejects_new_watchers() {
     let node = node();
     let mut stream = node.load_and_watch(ID);
     assert_eq!(checked(&mut stream).await, 0);
-    assert!(stream.next().now_or_never().is_none());
+    assert!(next_data(&mut stream).now_or_never().is_none());
     node.shutdown();
-    assert!(matches!(stream.next().await, Some(Err(LoadError::Closed))));
-    assert!(stream.next().await.is_none());
+    assert!(matches!(
+        next_data(&mut stream).await,
+        Some(Err(LoadError::Closed))
+    ));
+    assert!(next_data(&mut stream).await.is_none());
     assert!(matches!(
         node.load_and_watch(ID).next().await,
         Some(Err(LoadError::Closed))
@@ -260,7 +266,7 @@ async fn loading_keeps_the_node_alive_until_the_stream_is_closed_or_dropped() {
         );
         if close {
             stream.close();
-            assert!(stream.next().await.is_none());
+            assert!(next_data(&mut stream).await.is_none());
         } else {
             drop(stream);
         }

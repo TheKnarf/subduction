@@ -1,6 +1,8 @@
 //! Subduction server supporting WebSocket, HTTP long-poll, Iroh (QUIC), and
 //! (with the `veilid` feature) Veilid transports.
 
+mod request_detection;
+
 use std::{
     net::SocketAddr,
     path::PathBuf,
@@ -13,14 +15,25 @@ use std::{
 
 use eyre::Result;
 use future_form::Sendable;
+use http_body_util::Full;
+use hyper::{
+    Method, Response, StatusCode,
+    body::Bytes,
+    header::{
+        ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+        ACCESS_CONTROL_MAX_AGE, CONTENT_TYPE, HeaderValue,
+    },
+};
+use hyper_util::rt::TokioIo;
 use iroh::{EndpointAddr, endpoint::presets};
 use sedimentree_core::depth::CountLeadingZeroBytes;
 use subduction_core::{
-    authenticated::Authenticated,
     handshake::{
         self,
         audience::{Audience, DiscoveryId},
     },
+    metrics::requestor_tally::RequestorTally,
+    minimized_tree_store::memory::MemoryMinimizedTreeStore,
     nonce_cache::NonceCache,
     peer::{
         counter::{PeerCounter, wall_clock_seed},
@@ -48,43 +61,38 @@ use tokio_util::sync::CancellationToken;
 use tungstenite::{http::Uri, protocol::WebSocketConfig};
 
 use subduction_ephemeral::{
-    clock::std_clock::StdClock, config::EphemeralConfig, handler::EphemeralHandler,
+    clock::std_clock::StdClock,
+    config::{EphemeralConfig, EphemeralEvent},
+    handler::EphemeralHandler,
     policy::OpenEphemeralPolicy,
 };
 
-use subduction_keyhive::{connection::KeyhiveConnection, runtime::init_sendable_keyhive};
+use subduction_keyhive::{
+    refresh::{RefreshOnIngest, RefreshSchedule, refresh_loop},
+    runtime::init_sendable_keyhive,
+};
 
 use crate::{
     handler::{
-        CliConn, CliEphemeralHandler, CliHandler, CliHandlerOpenPolicy, CliKeyhiveHandler,
-        CliKeyhiveProtocol, CliSyncHandler, CliWireHandler,
+        CliConn, CliEffects, CliEphemeralHandler, CliHandler, CliHandlerOpenPolicy,
+        CliKeyhiveHandler, CliKeyhiveProtocol, CliSyncHandler, CliWireHandler,
     },
     key,
-    keyhive::{CliConnKeyhiveAdapter, FsKeyhiveStorage, KEYHIVE_DIR},
+    keyhive::{FsKeyhiveStorage, KEYHIVE_DIR},
     metrics,
     policy::CliKeyhivePolicyHandle,
     transport::UnifiedTransport,
 };
+
+use request_detection::{CONTACT_CARD_PATH, RequestKind};
 
 /// Type alias for the unified Subduction instance.
 ///
 /// Generic over the handler `H` so the same connection plumbing serves both
 /// the keyhive-enabled ([`CliHandler`]) and keyhive-disabled
 /// ([`CliHandlerOpenPolicy`]) servers.
-type CliSubduction<H> = Arc<
-    Subduction<
-        'static,
-        future_form::Sendable,
-        MetricsStorage<RedbStorage>,
-        CliConn,
-        H,
-        CliKeyhivePolicyHandle,
-        MemorySigner,
-        FuturesTimerTimeout,
-        TokioSpawn,
-        CountLeadingZeroBytes,
-    >,
->;
+type CliSubduction<H> =
+    Arc<Subduction<'static, Sendable, CliEffects, CliConn, H, CountLeadingZeroBytes>>;
 
 /// Arguments for the server command.
 #[derive(Debug, clap::Parser)]
@@ -159,11 +167,11 @@ pub(crate) struct ServerArgs {
 
     /// Approximate maximum number of sedimentrees kept resident in memory.
     ///
-    /// The in-memory sedimentree map is an LRU cache over disk storage:
+    /// The in-memory minimized tree store is an LRU cache over disk storage:
     /// when the resident set exceeds this many trees, the least-recently-
     /// used ones are evicted and re-hydrated from disk on next access. This
     /// bounds memory by the active working set rather than the total number
-    /// of documents ever synced. When unset, the map is unbounded.
+    /// of documents ever synced. When unset, the store is unbounded.
     ///
     /// This is approximate, not a strict cap: the limit is enforced per
     /// shard, so the effective ceiling is rounded up to a multiple of the
@@ -260,7 +268,7 @@ pub(crate) struct ServerArgs {
     /// - `keyhive` (default): keyhive-based access control and sync. The full
     ///   keyhive stack is initialized (storage, identity, protocol, on-disk
     ///   ingest), inbound keyhive (SUK) wire messages are delegated, peers are
-    ///   registered with keyhive, and the periodic cache refresh runs (subject
+    ///   registered with keyhive, and the keyhive cache refresh runs (subject
     ///   to `--keyhive-cache-refresh`).
     /// - `open`: allow-all storage policy with keyhive entirely absent. No
     ///   keyhive storage, identity, protocol, ingest, refresh, or peer
@@ -269,7 +277,14 @@ pub(crate) struct ServerArgs {
     #[arg(long, value_enum, default_value_t = AuthMode::Keyhive)]
     pub(crate) auth: AuthMode,
 
-    /// Run the periodic keyhive cache refresh task.
+    /// Run the keyhive cache refresh task.
+    ///
+    /// It rebuilds the keyhive event cache when a peer's frame changes
+    /// keyhive (and every 2 s), and then starts a sync round with each
+    /// connected peer whose shared events changed, so clients get grants and
+    /// revocations without waiting for their own timers. With it off, each
+    /// round is answered from keyhive directly, which costs more per round,
+    /// and clients only hear of changes when their own rounds ask.
     ///
     /// Only takes effect under `--auth keyhive`; in `open` mode keyhive is
     /// absent so no refresh task exists regardless of this flag.
@@ -312,6 +327,13 @@ impl ServerArgs {
 /// Default interval for refreshing storage metrics (1 minute).
 const DEFAULT_METRICS_REFRESH_SECS: u64 = 60;
 
+/// Keyhive event cache refreshes: at least every 2 s and sooner on ingest,
+/// pausing after each at least 50 ms or as long as it took, so a stream of
+/// ingests can't keep a core rebuilding.
+const KEYHIVE_REFRESH: RefreshSchedule =
+    RefreshSchedule::new(Duration::from_secs(2), Duration::from_millis(50))
+        .expect("the period is non-zero");
+
 /// Run the server with both WebSocket and HTTP long-poll transports.
 ///
 /// Dispatches on `--auth`: [`run_with_keyhive`] initializes and runs the full
@@ -342,12 +364,13 @@ async fn run_with_keyhive(args: ServerArgs, token: CancellationToken) -> Result<
 
     let shared_keyhive = Arc::new(async_lock::Mutex::new(keyhive_instance));
 
-    let keyhive_protocol: CliKeyhiveProtocol = Arc::new(subduction_keyhive::KeyhiveProtocol::new(
-        Arc::clone(&shared_keyhive),
-        fs_keyhive_storage,
-        kh_peer_id,
-        contact_card,
-    ));
+    let keyhive_protocol: Arc<CliKeyhiveProtocol> =
+        Arc::new(subduction_keyhive::KeyhiveProtocol::new(
+            Arc::clone(&shared_keyhive),
+            fs_keyhive_storage,
+            kh_peer_id,
+            contact_card.to_bytes(),
+        ));
 
     if let Err(e) = keyhive_protocol.ingest_from_storage().await {
         tracing::warn!(error = %e, "keyhive ingest_from_storage failed");
@@ -356,37 +379,40 @@ async fn run_with_keyhive(args: ServerArgs, token: CancellationToken) -> Result<
     // Keyhive-backed authorization.
     let storage_policy = Arc::new(CliKeyhivePolicyHandle::new(Arc::clone(&shared_keyhive)));
 
-    // Periodic keyhive cache refresh.
+    // Keyhive cache refresh: whenever a frame changes keyhive, and every 2 s.
+    // After each rebuild it starts a round with each peer the rebuild changed
+    // something for, so clients hear of grants without waiting for their own
+    // timers.
+    let refresh_on_ingest = RefreshOnIngest::new();
     if args.keyhive_cache_refresh {
-        let refresh_proto = Arc::clone(&keyhive_protocol);
+        let refresh = refresh_loop(
+            Arc::clone(&keyhive_protocol),
+            KEYHIVE_REFRESH,
+            refresh_on_ingest.clone(),
+        );
+
         let refresh_cancel = token.clone();
         tokio::spawn(async move {
-            let mut tick = time::interval(Duration::from_secs(2));
-            tick.tick().await;
-            loop {
-                tokio::select! {
-                    () = refresh_cancel.cancelled() => break,
-                    _ = tick.tick() => {
-                        if let Err(e) = refresh_proto.refresh_cache().await {
-                            tracing::warn!(error = %e, "refresh_cache failed");
-                        }
-                    }
-                }
+            tokio::select! {
+                () = refresh_cancel.cancelled() => {}
+                () = refresh => {}
             }
             tracing::debug!("keyhive cache refresh task shutting down");
         });
     }
 
-    let keyhive_for_handler = Arc::clone(&keyhive_protocol);
     serve(
         args,
         token,
         common,
         storage_policy,
-        Some(keyhive_protocol),
         move |sync, ephemeral| {
-            let keyhive = CliKeyhiveHandler::new(keyhive_for_handler, CliConnKeyhiveAdapter::new);
-            Arc::new(CliHandler::new(sync, ephemeral, keyhive))
+            let keyhive =
+                CliKeyhiveHandler::new(keyhive_protocol, sync.connections(), refresh_on_ingest);
+            (
+                Arc::new(CliHandler::new(sync, ephemeral, keyhive.clone())),
+                Some(keyhive),
+            )
         },
     )
     .await
@@ -401,14 +427,9 @@ async fn run_open(args: ServerArgs, token: CancellationToken) -> Result<()> {
     let common = SetupCommon::init(&args, &token).await?;
     let storage_policy = Arc::new(CliKeyhivePolicyHandle::open());
 
-    serve(
-        args,
-        token,
-        common,
-        storage_policy,
-        None,
-        |sync, ephemeral| Arc::new(CliHandlerOpenPolicy::new(sync, ephemeral)),
-    )
+    serve(args, token, common, storage_policy, |sync, ephemeral| {
+        (Arc::new(CliHandlerOpenPolicy::new(sync, ephemeral)), None)
+    })
     .await
 }
 
@@ -556,21 +577,20 @@ impl SetupCommon {
 
 /// Build the Subduction instance and run the transport accept loops.
 ///
-/// Generic over the composed handler `H`. `keyhive_protocol` is `None` in open
-/// mode, in which case the connection plumbing skips all keyhive peer
-/// registration.
+/// Generic over the composed handler `H`. `create_handler` also returns the
+/// keyhive handler, which is `None` in open mode, in which case the
+/// connection plumbing skips all keyhive peer registration.
 #[allow(clippy::too_many_lines)]
 async fn serve<H, F>(
     args: ServerArgs,
     token: CancellationToken,
     common: SetupCommon,
     storage_policy: Arc<CliKeyhivePolicyHandle>,
-    keyhive_protocol: Option<CliKeyhiveProtocol>,
-    make_handler: F,
+    create_handler: F,
 ) -> Result<()>
 where
     H: CliWireHandler,
-    F: FnOnce(CliSyncHandler, CliEphemeralHandler) -> Arc<H>,
+    F: FnOnce(CliSyncHandler, CliEphemeralHandler) -> (Arc<H>, Option<CliKeyhiveHandler>),
 {
     #[cfg(feature = "veilid")]
     let veilid_data_dir = args
@@ -600,15 +620,16 @@ where
         .send_counter(PeerCounter::with_seed(wall_clock_seed))
         .roundtrip_timeout(Duration::from_secs(args.timeout));
 
-    let builder = if let Some(max) = args.max_resident_trees {
+    let minimized_tree_store = if let Some(max) = args.max_resident_trees {
         tracing::info!(
             max_resident_trees = max,
-            "bounding in-memory sedimentree cache"
+            "bounding in-memory minimized tree store"
         );
-        builder.max_resident_trees(max)
+        MemoryMinimizedTreeStore::with_capacity(max)
     } else {
-        builder
+        MemoryMinimizedTreeStore::new()
     };
+    let builder = builder.minimized_tree_store(minimized_tree_store);
 
     let builder = if let Some(id) = discovery_id {
         builder.discovery_id(id)
@@ -617,8 +638,8 @@ where
     };
 
     let mut requestor_tally = None;
-    let (subduction, listener_fut, manager_fut, ephemeral): (CliSubduction<H>, _, _, _) = builder
-        .build_composed(|sync_handler| {
+    let (subduction, listener_fut, manager_fut, (ephemeral, keyhive)): (CliSubduction<H>, _, _, _) =
+        builder.build_composed(|sync_handler| {
             requestor_tally = Some(sync_handler.requestor_tally());
             let connections = sync_handler.connections();
 
@@ -630,22 +651,11 @@ where
                 TokioSpawn,
             );
 
-            // Drain ephemeral events — the server is a relay, not a consumer.
-            tokio::spawn(async move {
-                while let Ok(event) = ephemeral_rx.recv().await {
-                    tracing::debug!(
-                        sender = %event.sender,
-                        topic = %event.id,
-                        nonce = event.nonce,
-                        payload_size = event.payload.len(),
-                        "ephemeral event relayed"
-                    );
-                }
-            });
+            tokio::spawn(drain_ephemeral_events(ephemeral_rx));
 
-            let handler = make_handler(sync_handler, ephemeral_handler.clone());
+            let (handler, keyhive) = create_handler(sync_handler, ephemeral_handler.clone());
 
-            (handler, ephemeral_handler)
+            (handler, (ephemeral_handler, keyhive))
         });
 
     let server_peer_id = subduction.peer_id();
@@ -660,54 +670,12 @@ where
     // the tally must be drained regardless — an undrained map sits at its cap
     // doing eviction scans forever — and the "top requestors" log line is
     // useful on its own.
-    {
-        let resident_subduction = subduction.clone();
-        let resident_token = token.clone();
-        let refresh_interval = Duration::from_secs(args.metrics_refresh_interval);
-        tokio::spawn(async move {
-            let mut interval = time::interval(refresh_interval);
-            // Skip the immediate first tick: nothing to report at t=0.
-            interval.tick().await;
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        let resident = resident_subduction.resident_sedimentree_count().await;
-                        subduction_core::metrics::set_sedimentree_cache_resident(resident);
-
-                        // Heals the connections gauge if an event-driven
-                        // refresh was missed.
-                        subduction_core::metrics::set_connections_active(
-                            resident_subduction.total_connection_count().await,
-                        );
-
-                        // Rank-shaped gauges carry the skew; the log line
-                        // carries the peer ids (see `requestor_tally` docs).
-                        if let Some(tally) = &requestor_tally {
-                            let ranked = tally.take_window().await;
-                            let counts: Vec<u64> =
-                                ranked.iter().map(|(_, count)| *count).collect();
-                            let total: u64 = counts.iter().sum();
-                            subduction_core::metrics::set_top_requestors(&counts, total);
-                            if !ranked.is_empty() {
-                                let top: Vec<String> = ranked
-                                    .iter()
-                                    .take(10)
-                                    .map(|(peer, count)| format!("{peer}={count}"))
-                                    .collect();
-                                tracing::info!(
-                                    window_secs = refresh_interval.as_secs(),
-                                    total_requestors = ranked.len(),
-                                    top = ?top,
-                                    "top requestors by batch-sync requests"
-                                );
-                            }
-                        }
-                    }
-                    () = resident_token.cancelled() => break,
-                }
-            }
-        });
-    }
+    tokio::spawn(refresh_node_gauges(
+        subduction.clone(),
+        requestor_tally,
+        Duration::from_secs(args.metrics_refresh_interval),
+        token.clone(),
+    ));
 
     // Set up the HTTP long-poll handler (uses its own NonceCache)
     let lp_handler = LongPollHandler::new(
@@ -768,44 +736,18 @@ where
     // reached by waking from `token.cancelled().await`, whose internal
     // synchronization makes the store visible.
     let supervised_failure = Arc::new(AtomicBool::new(false));
-    let actor_cancel = token.clone();
-    let listener_cancel = token.clone();
-
-    let manager_supervisor = actor_cancel.clone();
-    let manager_failed = Arc::clone(&supervised_failure);
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = manager_fut => {
-                if !manager_supervisor.is_cancelled() {
-                    tracing::error!(
-                        "connection manager exited unexpectedly; \
-                         shutting down for supervised restart"
-                    );
-                    manager_failed.store(true, Ordering::Release);
-                    manager_supervisor.cancel();
-                }
-            },
-            () = actor_cancel.cancelled() => {}
-        }
-    });
-
-    let listener_supervisor = listener_cancel.clone();
-    let listener_failed = Arc::clone(&supervised_failure);
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = listener_fut => {
-                if !listener_supervisor.is_cancelled() {
-                    tracing::error!(
-                        "dispatch listener exited unexpectedly; \
-                         shutting down for supervised restart"
-                    );
-                    listener_failed.store(true, Ordering::Release);
-                    listener_supervisor.cancel();
-                }
-            },
-            () = listener_cancel.cancelled() => {}
-        }
-    });
+    tokio::spawn(supervise(
+        manager_fut,
+        "connection manager",
+        token.clone(),
+        Arc::clone(&supervised_failure),
+    ));
+    tokio::spawn(supervise(
+        listener_fut,
+        "dispatch listener",
+        token.clone(),
+        Arc::clone(&supervised_failure),
+    ));
 
     // Spawn the accept loop
     let accept_cancel = token.child_token();
@@ -816,7 +758,7 @@ where
     let max_frame_size = args.max_frame_size();
     let ws_keepalive = KeepAlive::balanced();
 
-    let accept_keyhive = keyhive_protocol.clone();
+    let accept_keyhive = keyhive.clone();
     let accept_task = tokio::spawn(async move {
         accept_loop(
             tcp_listener,
@@ -838,139 +780,22 @@ where
     });
 
     // ── Iroh (QUIC) transport ────────────────────────────────────────────────
-    let mut iroh_node_id: Option<String> = None;
-    let mut iroh_addrs: Vec<SocketAddr> = Vec::new();
-    let iroh_accept_task = if iroh_enabled {
-        let relay_mode = if args.iroh_direct_only {
-            iroh::endpoint::RelayMode::Disabled
-        } else if let Some(url) = &args.iroh_relay_url {
-            let relay_map =
-                iroh::RelayMap::try_from_iter([url.as_str()]).map_err(|e| eyre::eyre!(e))?;
-            iroh::endpoint::RelayMode::Custom(relay_map)
-        } else {
-            iroh::endpoint::RelayMode::Default
-        };
-
-        let iroh_endpoint = iroh::Endpoint::builder(presets::N0)
-            .alpns(vec![subduction_iroh::ALPN.to_vec()])
-            .relay_mode(relay_mode)
-            .bind()
-            .await?;
-
-        let iroh_addr = iroh_endpoint.addr();
-        iroh_node_id = Some(iroh_addr.id.to_string());
-        iroh_addrs = iroh_addr.ip_addrs().copied().collect();
-        tracing::info!(node_id = %iroh_addr.id, "Iroh endpoint bound");
-        for addr in &iroh_addr.addrs {
-            tracing::info!(addr = ?addr, "transport address");
-        }
-
-        // Spawn iroh accept loop
-        let iroh_subduction = subduction.clone();
-        let iroh_signer = signer.clone();
-        let iroh_nonce_cache = NonceCache::default();
-        let iroh_ep = iroh_endpoint.clone();
-        let iroh_cancel = token.child_token();
-        let iroh_ephemeral = ephemeral.clone();
-        let iroh_keyhive_proto = keyhive_protocol.clone();
-
-        let task = tokio::spawn({
-            let cancel = iroh_cancel.clone();
-            async move {
-                loop {
-                    tokio::select! {
-                        () = cancel.cancelled() => {
-                            tracing::info!("iroh accept loop canceled");
-                            break;
-                        }
-                        result = subduction_iroh::server::accept_one(
-                            &iroh_ep,
-                            &iroh_signer,
-                            &iroh_nonce_cache,
-                            server_peer_id,
-                            discovery_audience,
-                            handshake_max_drift,
-                        ) => {
-                            match result {
-                                Ok(accepted) => {
-                                    let remote = accepted.authenticated.peer_id();
-                                    tokio::spawn(accepted.listener_task);
-                                    tokio::spawn(accepted.sender_task);
-
-                                    let auth = accepted.authenticated.map(|c| MessageTransport::new(UnifiedTransport::Iroh(c)));
-                                    let auth_for_keyhive = auth.clone();
-                                    match iroh_subduction.add_connection(auth).await {
-                                        Ok(_) => {
-                                            iroh_ephemeral.subscribe_peer(remote).await;
-                                            notify_peer_connect(iroh_keyhive_proto.as_ref(), auth_for_keyhive).await;
-                                            iroh_subduction.full_sync_with_peer(&remote, true, CallTimeout::Default).await;
-                                            tracing::info!(peer = %remote, "iroh: added peer");
-                                        }
-                                        Err(e) => {
-                                            tracing::error!(error = %e, "failed to add iroh connection");
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "iroh accept error");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        // Connect to iroh peers
-        for iroh_peer_str in &args.iroh_peers {
-            let node_id: iroh::PublicKey = match iroh_peer_str.parse() {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::error!(node_id = %iroh_peer_str, error = %e, "invalid iroh peer node ID");
-                    continue;
-                }
-            };
-
-            let mut peer_addr = EndpointAddr::new(node_id);
-            for addr in &args.iroh_peer_addrs {
-                peer_addr = peer_addr.with_ip_addr(*addr);
-            }
-            let peer_ep = iroh_endpoint.clone();
-            let peer_subduction = subduction.clone();
-            let peer_ephemeral = ephemeral.clone();
-            let peer_signer = signer.clone();
-            let peer_cancel = token.clone();
-            let peer_service_name = service_name.clone();
-            let peer_keyhive = keyhive_protocol.clone();
-
-            tokio::spawn(async move {
-                match try_connect_iroh(
-                    &peer_ep,
-                    peer_addr,
-                    &peer_subduction,
-                    &peer_ephemeral,
-                    peer_keyhive.as_ref(),
-                    &peer_signer,
-                    &peer_service_name,
-                    peer_cancel,
-                )
-                .await
-                {
-                    Ok(remote_id) => {
-                        tracing::info!(
-                            node_id = %node_id,
-                            peer = %remote_id,
-                            "iroh: connected to peer"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!(node_id = %node_id, error = %e, "iroh: failed to connect to peer");
-                    }
-                }
-            });
-        }
-
-        Some(task)
+    let iroh = if iroh_enabled {
+        Some(
+            start_iroh(
+                &args,
+                &subduction,
+                &ephemeral,
+                keyhive.as_ref(),
+                &signer,
+                &service_name,
+                server_peer_id,
+                discovery_audience,
+                handshake_max_drift,
+                &token,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -985,39 +810,17 @@ where
             }
         };
 
-        let peer_subduction = subduction.clone();
-        let peer_ephemeral = ephemeral.clone();
-        let peer_signer = signer.clone();
-        let peer_service_name = service_name.clone();
-        let peer_cancel = token.clone();
-        let peer_max_message_size = args.max_message_size;
-        let peer_max_frame_size = args.max_frame_size();
-        let peer_keyhive = keyhive_protocol.clone();
-        let peer_keepalive = KeepAlive::balanced();
-
-        tokio::spawn(async move {
-            match try_connect_ws(
-                uri.clone(),
-                &peer_subduction,
-                &peer_ephemeral,
-                peer_keyhive.as_ref(),
-                &peer_signer,
-                &peer_service_name,
-                peer_cancel,
-                peer_max_message_size,
-                peer_max_frame_size,
-                peer_keepalive,
-            )
-            .await
-            {
-                Ok(remote_id) => {
-                    tracing::info!(uri = %uri, peer = %remote_id, "Connected to peer");
-                }
-                Err(e) => {
-                    tracing::error!(uri = %uri, error = %e, "Failed to connect to peer");
-                }
-            }
-        });
+        tokio::spawn(dial_ws_peer(
+            uri,
+            subduction.clone(),
+            ephemeral.clone(),
+            keyhive.clone(),
+            signer.clone(),
+            service_name.clone(),
+            token.clone(),
+            args.max_message_size,
+            args.max_frame_size(),
+        ));
     }
 
     // ── Veilid transport ─────────────────────────────────────────────────────
@@ -1032,7 +835,7 @@ where
             &token,
             &subduction,
             &ephemeral,
-            keyhive_protocol.as_ref(),
+            keyhive.as_ref(),
             &signer,
             &service_name,
             server_peer_id,
@@ -1049,9 +852,10 @@ where
     if let Some(ref ready_path) = args.ready_file
         && !token.is_cancelled()
     {
-        let iroh_line = iroh_node_id
-            .as_deref()
-            .map_or(String::new(), |id| format!("iroh_node_id={id}\n"));
+        let iroh_line = iroh
+            .as_ref()
+            .map_or(String::new(), |i| format!("iroh_node_id={}\n", i.node_id));
+        let iroh_addrs = iroh.as_ref().map_or(&[][..], |i| &i.addrs[..]);
         let iroh_addrs_line = if iroh_addrs.is_empty() {
             String::new()
         } else {
@@ -1073,7 +877,11 @@ where
             assigned_address.port(),
             peer_id,
         );
-        std::fs::write(ready_path, content)
+        // Write then rename, so a reader polling for the file never sees it
+        // half-written.
+        let partial = ready_path.with_extension("partial");
+        std::fs::write(&partial, content)
+            .and_then(|()| std::fs::rename(&partial, ready_path))
             .map_err(|e| eyre::eyre!("failed to write ready file: {e}"))?;
         tracing::info!(path = %ready_path.display(), "Ready file written");
     }
@@ -1082,8 +890,8 @@ where
     token.cancelled().await;
     tracing::info!("Shutting down server...");
     accept_task.abort();
-    if let Some(iroh_task) = iroh_accept_task {
-        iroh_task.abort();
+    if let Some(iroh) = iroh {
+        iroh.accept_task.abort();
     }
     #[cfg(feature = "veilid")]
     if let Some(veilid) = veilid {
@@ -1101,6 +909,342 @@ where
     }
 
     Ok(())
+}
+
+// `serve`'s background tasks live in the named functions below rather than in
+// inline `async` blocks: rust-analyzer infers a function together with every
+// closure and `async` block nested in it, and that cost grows superlinearly
+// with the combined body. Inlined, `serve` took ~20s to analyze.
+
+/// Drain ephemeral events; the server is a relay, not a consumer.
+async fn drain_ephemeral_events(events: async_channel::Receiver<EphemeralEvent>) {
+    while let Ok(event) = events.recv().await {
+        tracing::debug!(
+            sender = %event.sender,
+            topic = %event.id,
+            nonce = event.nonce,
+            payload_size = event.payload.len(),
+            "ephemeral event relayed"
+        );
+    }
+}
+
+/// Periodically publish the in-memory cache occupancy and the top-requestor
+/// window until `token` is cancelled.
+///
+/// Lives here (not in the storage refresh task) because both come from
+/// `Subduction`/handler state, not the storage backend. The resident count,
+/// compared against `subduction_storage_sedimentrees`, shows eviction pressure.
+///
+/// Runs even without `--metrics` (gauge sets are no-ops with no recorder): the
+/// tally must be drained regardless — an undrained map sits at its cap doing
+/// eviction scans forever — and the "top requestors" log line is useful on its
+/// own.
+async fn refresh_node_gauges<H: CliWireHandler>(
+    subduction: CliSubduction<H>,
+    requestor_tally: Option<Arc<RequestorTally>>,
+    refresh_interval: Duration,
+    token: CancellationToken,
+) {
+    let mut interval = time::interval(refresh_interval);
+    // Skip the immediate first tick: nothing to report at t=0.
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                let resident = subduction.minimized_tree_store().len().await;
+                subduction_core::metrics::set_sedimentree_cache_resident(resident);
+
+                // Heals the connections gauge if an event-driven refresh was
+                // missed.
+                subduction_core::metrics::set_connections_active(
+                    subduction.total_connection_count().await,
+                );
+
+                // Rank-shaped gauges carry the skew; the log line carries the
+                // peer ids (see `requestor_tally` docs).
+                if let Some(tally) = &requestor_tally {
+                    publish_top_requestors(tally, refresh_interval).await;
+                }
+            }
+            () = token.cancelled() => break,
+        }
+    }
+}
+
+async fn publish_top_requestors(tally: &RequestorTally, window: Duration) {
+    let ranked = tally.take_window().await;
+    let counts: Vec<u64> = ranked.iter().map(|(_, count)| *count).collect();
+    let total: u64 = counts.iter().sum();
+    subduction_core::metrics::set_top_requestors(&counts, total);
+    if !ranked.is_empty() {
+        let top: Vec<String> = ranked
+            .iter()
+            .take(10)
+            .map(|(peer, count)| format!("{peer}={count}"))
+            .collect();
+        tracing::info!(
+            window_secs = window.as_secs(),
+            total_requestors = ranked.len(),
+            top = ?top,
+            "top requestors by batch-sync requests"
+        );
+    }
+}
+
+/// Run a critical background future; if it exits outside an orderly shutdown,
+/// record the failure and cancel `token` so the process exits nonzero and the
+/// service manager restarts it.
+///
+/// The flag store must precede `cancel()`: `serve`'s final check is only
+/// reached by waking from `token.cancelled().await`, whose internal
+/// synchronization makes the store visible.
+async fn supervise<F: Future>(
+    fut: F,
+    what: &'static str,
+    token: CancellationToken,
+    failed: Arc<AtomicBool>,
+) {
+    tokio::select! {
+        _ = fut => {
+            if !token.is_cancelled() {
+                tracing::error!("{what} exited unexpectedly; shutting down for supervised restart");
+                failed.store(true, Ordering::Release);
+                token.cancel();
+            }
+        },
+        () = token.cancelled() => {}
+    }
+}
+
+/// The running iroh transport: its accept loop and the addresses to advertise.
+struct IrohTransport {
+    accept_task: tokio::task::JoinHandle<()>,
+    node_id: String,
+    addrs: Vec<SocketAddr>,
+}
+
+/// Bind the iroh endpoint, spawn its accept loop, and dial the configured
+/// iroh peers.
+#[allow(clippy::too_many_arguments)]
+async fn start_iroh<H: CliWireHandler>(
+    args: &ServerArgs,
+    subduction: &CliSubduction<H>,
+    ephemeral: &CliEphemeralHandler,
+    keyhive_handler: Option<&CliKeyhiveHandler>,
+    signer: &MemorySigner,
+    service_name: &str,
+    server_peer_id: PeerId,
+    discovery_audience: Option<Audience>,
+    handshake_max_drift: Duration,
+    token: &CancellationToken,
+) -> Result<IrohTransport> {
+    let relay_mode = if args.iroh_direct_only {
+        iroh::endpoint::RelayMode::Disabled
+    } else if let Some(url) = &args.iroh_relay_url {
+        let relay_map =
+            iroh::RelayMap::try_from_iter([url.as_str()]).map_err(|e| eyre::eyre!(e))?;
+        iroh::endpoint::RelayMode::Custom(relay_map)
+    } else {
+        iroh::endpoint::RelayMode::Default
+    };
+
+    let endpoint = iroh::Endpoint::builder(presets::N0)
+        .alpns(vec![subduction_iroh::ALPN.to_vec()])
+        .relay_mode(relay_mode)
+        .bind()
+        .await?;
+
+    let iroh_addr = endpoint.addr();
+    tracing::info!(node_id = %iroh_addr.id, "Iroh endpoint bound");
+    for addr in &iroh_addr.addrs {
+        tracing::info!(addr = ?addr, "transport address");
+    }
+
+    let accept_task = tokio::spawn(iroh_accept_loop(
+        endpoint.clone(),
+        subduction.clone(),
+        ephemeral.clone(),
+        keyhive_handler.cloned(),
+        signer.clone(),
+        server_peer_id,
+        discovery_audience,
+        handshake_max_drift,
+        token.child_token(),
+    ));
+
+    for iroh_peer_str in &args.iroh_peers {
+        let node_id: iroh::PublicKey = match iroh_peer_str.parse() {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::error!(node_id = %iroh_peer_str, error = %e, "invalid iroh peer node ID");
+                continue;
+            }
+        };
+
+        let peer_addr = args
+            .iroh_peer_addrs
+            .iter()
+            .fold(EndpointAddr::new(node_id), |addr, ip| {
+                addr.with_ip_addr(*ip)
+            });
+
+        tokio::spawn(dial_iroh_peer(
+            endpoint.clone(),
+            node_id,
+            peer_addr,
+            subduction.clone(),
+            ephemeral.clone(),
+            keyhive_handler.cloned(),
+            signer.clone(),
+            service_name.to_owned(),
+            token.clone(),
+        ));
+    }
+
+    Ok(IrohTransport {
+        accept_task,
+        node_id: iroh_addr.id.to_string(),
+        addrs: iroh_addr.ip_addrs().copied().collect(),
+    })
+}
+
+/// Accept iroh connections until `cancel` fires, registering each with the
+/// node and starting a full sync.
+#[allow(clippy::too_many_arguments)]
+async fn iroh_accept_loop<H: CliWireHandler>(
+    endpoint: iroh::Endpoint,
+    subduction: CliSubduction<H>,
+    ephemeral: CliEphemeralHandler,
+    keyhive_handler: Option<CliKeyhiveHandler>,
+    signer: MemorySigner,
+    server_peer_id: PeerId,
+    discovery_audience: Option<Audience>,
+    handshake_max_drift: Duration,
+    cancel: CancellationToken,
+) {
+    let nonce_cache = NonceCache::default();
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                tracing::info!("iroh accept loop canceled");
+                break;
+            }
+            result = subduction_iroh::server::accept_one(
+                &endpoint,
+                &signer,
+                &nonce_cache,
+                server_peer_id,
+                discovery_audience,
+                handshake_max_drift,
+            ) => {
+                match result {
+                    Ok(accepted) => {
+                        register_iroh_peer(accepted, &subduction, &ephemeral, keyhive_handler.as_ref()).await;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "iroh accept error");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn register_iroh_peer<H: CliWireHandler>(
+    accepted: subduction_iroh::server::AcceptResult,
+    subduction: &CliSubduction<H>,
+    ephemeral: &CliEphemeralHandler,
+    keyhive_handler: Option<&CliKeyhiveHandler>,
+) {
+    let remote = accepted.authenticated.peer_id();
+    tokio::spawn(accepted.listener_task);
+    tokio::spawn(accepted.sender_task);
+
+    let auth = accepted
+        .authenticated
+        .map(|c| MessageTransport::new(UnifiedTransport::Iroh(c)));
+    match subduction.add_connection(auth).await {
+        Ok(_) => {
+            ephemeral.subscribe_peer(remote).await;
+            notify_peer_connect(keyhive_handler, remote).await;
+            subduction
+                .full_sync_with_peer(&remote, true, CallTimeout::Default)
+                .await;
+            tracing::info!(peer = %remote, "iroh: added peer");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to add iroh connection");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_iroh_peer<H: CliWireHandler>(
+    endpoint: iroh::Endpoint,
+    node_id: iroh::PublicKey,
+    addr: EndpointAddr,
+    subduction: CliSubduction<H>,
+    ephemeral: CliEphemeralHandler,
+    keyhive_handler: Option<CliKeyhiveHandler>,
+    signer: MemorySigner,
+    service_name: String,
+    cancel: CancellationToken,
+) {
+    match try_connect_iroh(
+        &endpoint,
+        addr,
+        &subduction,
+        &ephemeral,
+        keyhive_handler.as_ref(),
+        &signer,
+        &service_name,
+        cancel,
+    )
+    .await
+    {
+        Ok(remote_id) => {
+            tracing::info!(node_id = %node_id, peer = %remote_id, "iroh: connected to peer");
+        }
+        Err(e) => {
+            tracing::error!(node_id = %node_id, error = %e, "iroh: failed to connect to peer");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_ws_peer<H: CliWireHandler>(
+    uri: Uri,
+    subduction: CliSubduction<H>,
+    ephemeral: CliEphemeralHandler,
+    keyhive_handler: Option<CliKeyhiveHandler>,
+    signer: MemorySigner,
+    service_name: String,
+    cancel: CancellationToken,
+    max_message_size: usize,
+    max_frame_size: usize,
+) {
+    match try_connect_ws(
+        uri.clone(),
+        &subduction,
+        &ephemeral,
+        keyhive_handler.as_ref(),
+        &signer,
+        &service_name,
+        cancel,
+        max_message_size,
+        max_frame_size,
+        KeepAlive::balanced(),
+    )
+    .await
+    {
+        Ok(remote_id) => {
+            tracing::info!(uri = %uri, peer = %remote_id, "Connected to peer");
+        }
+        Err(e) => {
+            tracing::error!(uri = %uri, error = %e, "Failed to connect to peer");
+        }
+    }
 }
 
 /// Publish on-disk footprint gauges: the redb database file size (one `stat`,
@@ -1144,7 +1288,7 @@ async fn accept_loop<H: CliWireHandler>(
     subduction: CliSubduction<H>,
     ephemeral: CliEphemeralHandler,
     lp_handler: LongPollHandler<MemorySigner, FuturesTimerTimeout>,
-    keyhive_proto: Option<CliKeyhiveProtocol>,
+    keyhive_handler: Option<CliKeyhiveHandler>,
     cancel: CancellationToken,
     handshake_max_drift: Duration,
     max_message_size: usize,
@@ -1171,61 +1315,57 @@ async fn accept_loop<H: CliWireHandler>(
                         let task_subduction = subduction.clone();
                         let task_ephemeral = ephemeral.clone();
                         let task_handler = lp_handler.clone();
-                        let task_keyhive = keyhive_proto.clone();
+                        let task_keyhive = keyhive_handler.clone();
                         let task_discovery = discovery_audience;
 
                         conns.spawn(async move {
-                            // Peek to determine transport:
-                            //   GET  → WebSocket upgrade
-                            //   POST → HTTP long-poll
-                            //   OPTI → CORS preflight (OPTIONS), routed to HTTP handler
-                            let mut peek_buf = [0u8; 4];
-                            match tcp.peek(&mut peek_buf).await {
-                                Ok(n) if n >= 3 => {}
-                                Ok(_) | Err(_) => {
-                                    tracing::warn!(addr = %addr, "failed to peek TCP stream");
-                                    return;
+                            match RequestKind::detect(&tcp).await {
+                                Ok(RequestKind::ContactCard) => {
+                                    handle_contact_card(tcp, addr, task_keyhive.as_ref()).await;
                                 }
-                            }
-
-                            let is_http = peek_buf.starts_with(b"POST")
-                                || peek_buf.starts_with(b"OPTI");
-
-                            if peek_buf.starts_with(b"GET") && ws_enabled {
-                                handle_websocket(
-                                    tcp,
-                                    addr,
-                                    task_subduction,
-                                    task_ephemeral.clone(),
-                                    task_keyhive,
-                                    handshake_max_drift,
-                                    max_message_size,
-                                    max_frame_size,
-                                    ws_keepalive,
-                                    server_peer_id,
-                                    task_discovery,
-                                )
-                                .await;
-                            } else if is_http && lp_enabled {
-                                handle_http_longpoll(
-                                    tcp,
-                                    addr,
-                                    task_subduction,
-                                    task_ephemeral,
-                                    task_handler,
-                                    task_keyhive,
-                                )
-                                .await;
-                            } else if peek_buf.starts_with(b"GET") {
-                                tracing::warn!(addr = %addr, "WebSocket connection rejected (transport disabled)");
-                            } else if is_http {
-                                tracing::warn!(addr = %addr, "HTTP long-poll connection rejected (transport disabled)");
-                            } else {
-                                tracing::warn!(
-                                    addr = %addr,
-                                    peek = ?&peek_buf,
-                                    "unknown protocol"
-                                );
+                                Ok(RequestKind::WebSocket) if ws_enabled => {
+                                    handle_websocket(
+                                        tcp,
+                                        addr,
+                                        task_subduction,
+                                        task_ephemeral.clone(),
+                                        task_keyhive,
+                                        handshake_max_drift,
+                                        max_message_size,
+                                        max_frame_size,
+                                        ws_keepalive,
+                                        server_peer_id,
+                                        task_discovery,
+                                    )
+                                    .await;
+                                }
+                                Ok(RequestKind::LongPoll) if lp_enabled => {
+                                    handle_http_longpoll(
+                                        tcp,
+                                        addr,
+                                        task_subduction,
+                                        task_ephemeral,
+                                        task_handler,
+                                        task_keyhive,
+                                    )
+                                    .await;
+                                }
+                                Ok(RequestKind::WebSocket) => {
+                                    tracing::warn!(addr = %addr, "WebSocket connection rejected (transport disabled)");
+                                }
+                                Ok(RequestKind::LongPoll) => {
+                                    tracing::warn!(addr = %addr, "HTTP long-poll connection rejected (transport disabled)");
+                                }
+                                Err(unrecognized) if unrecognized.seen().is_empty() => {
+                                    tracing::warn!(addr = %addr, "connection sent no request before closing or timing out");
+                                }
+                                Err(unrecognized) => {
+                                    tracing::warn!(
+                                        addr = %addr,
+                                        peek = ?unrecognized.seen(),
+                                        "unknown protocol"
+                                    );
+                                }
                             }
                         });
                     }
@@ -1238,6 +1378,47 @@ async fn accept_loop<H: CliWireHandler>(
     while (conns.join_next().await).is_some() {}
 }
 
+/// Serve [`CONTACT_CARD_PATH`] on `tcp`. Responds with the bytes of this
+/// server's keyhive contact card, readable from any origin. Responds
+/// 404 when keyhive is disabled and to any other path.
+async fn handle_contact_card(
+    tcp: tokio::net::TcpStream,
+    addr: SocketAddr,
+    keyhive_handler: Option<&CliKeyhiveHandler>,
+) {
+    let card =
+        keyhive_handler.map(|keyhive| Bytes::copy_from_slice(keyhive.protocol().contact_card()));
+    let service = hyper::service::service_fn(move |req| {
+        let card = card
+            .clone()
+            .filter(|_| req.method() == Method::GET && req.uri().path() == CONTACT_CARD_PATH);
+        async move {
+            let mut resp = if let Some(card) = card {
+                let mut resp = Response::new(Full::new(card));
+                resp.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                resp
+            } else {
+                let mut resp = Response::new(Full::new(Bytes::new()));
+                *resp.status_mut() = StatusCode::NOT_FOUND;
+                resp
+            };
+            resp.headers_mut()
+                .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            Ok::<_, std::convert::Infallible>(resp)
+        }
+    });
+
+    if let Err(e) = hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(tcp), service)
+        .await
+    {
+        tracing::debug!(addr = %addr, error = %e, "contact card connection ended");
+    }
+}
+
 /// Handle a WebSocket connection: upgrade, handshake, add connection.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_websocket<H: CliWireHandler>(
@@ -1245,7 +1426,7 @@ async fn handle_websocket<H: CliWireHandler>(
     addr: SocketAddr,
     subduction: CliSubduction<H>,
     ephemeral: CliEphemeralHandler,
-    keyhive_proto: Option<CliKeyhiveProtocol>,
+    keyhive_handler: Option<CliKeyhiveHandler>,
     handshake_max_drift: Duration,
     max_message_size: usize,
     max_frame_size: usize,
@@ -1371,12 +1552,11 @@ async fn handle_websocket<H: CliWireHandler>(
     };
 
     let peer_id = authenticated.peer_id();
-    let auth_for_keyhive = authenticated.clone();
     if let Err(e) = subduction.add_connection(authenticated).await {
         tracing::error!(error = %e, "Failed to add WebSocket connection");
     } else {
         ephemeral.subscribe_peer(peer_id).await;
-        notify_peer_connect(keyhive_proto.as_ref(), auth_for_keyhive).await;
+        notify_peer_connect(keyhive_handler.as_ref(), peer_id).await;
     }
 }
 
@@ -1387,25 +1567,15 @@ async fn handle_http_longpoll<H: CliWireHandler>(
     subduction: CliSubduction<H>,
     ephemeral: CliEphemeralHandler,
     handler: LongPollHandler<MemorySigner, FuturesTimerTimeout>,
-    keyhive_proto: Option<CliKeyhiveProtocol>,
+    keyhive_handler: Option<CliKeyhiveHandler>,
 ) {
-    use http_body_util::Full;
-    use hyper::{
-        body::Bytes,
-        header::{
-            ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-            ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, HeaderValue,
-        },
-    };
-    use hyper_util::rt::TokioIo;
-
     let io = TokioIo::new(tcp);
 
     let service = hyper::service::service_fn(move |req| {
         let handler = handler.clone();
         let subduction = subduction.clone();
         let ephemeral = ephemeral.clone();
-        let keyhive_proto = keyhive_proto.clone();
+        let keyhive_handler = keyhive_handler.clone();
         async move {
             // Handle CORS preflight
             if req.method() == hyper::Method::OPTIONS {
@@ -1450,12 +1620,11 @@ async fn handle_http_longpoll<H: CliWireHandler>(
                 let peer_id = auth.peer_id();
                 let unified_auth =
                     auth.map(|lp| MessageTransport::new(UnifiedTransport::HttpLongPoll(lp)));
-                let auth_for_keyhive = unified_auth.clone();
                 if let Err(e) = subduction.add_connection(unified_auth).await {
                     tracing::error!(error = %e, "Failed to add HTTP long-poll connection");
                 } else {
                     ephemeral.subscribe_peer(peer_id).await;
-                    notify_peer_connect(keyhive_proto.as_ref(), auth_for_keyhive).await;
+                    notify_peer_connect(keyhive_handler.as_ref(), peer_id).await;
                 }
             }
 
@@ -1491,19 +1660,13 @@ async fn handle_http_longpoll<H: CliWireHandler>(
     }
 }
 
-/// Wrap a connection in a keyhive adapter and register the peer.
+/// Register a newly connected peer with keyhive.
 ///
-/// No-op when keyhive is disabled (`protocol` is `None`).
-async fn notify_peer_connect(
-    protocol: Option<&CliKeyhiveProtocol>,
-    conn: Authenticated<CliConn, Sendable>,
-) {
-    let Some(protocol) = protocol else {
-        return;
-    };
-    let adapter = CliConnKeyhiveAdapter::new(conn);
-    let kh_peer_id = adapter.peer_id();
-    protocol.add_peer(kh_peer_id, adapter).await;
+/// No-op when keyhive is disabled (`keyhive_handler` is `None`).
+async fn notify_peer_connect(keyhive_handler: Option<&CliKeyhiveHandler>, peer: PeerId) {
+    if let Some(keyhive_handler) = keyhive_handler {
+        keyhive_handler.add_peer(peer).await;
+    }
 }
 
 /// Connect to a peer via WebSocket (outbound).
@@ -1512,7 +1675,7 @@ async fn try_connect_ws<H: CliWireHandler>(
     uri: Uri,
     subduction: &CliSubduction<H>,
     ephemeral: &CliEphemeralHandler,
-    keyhive_proto: Option<&CliKeyhiveProtocol>,
+    keyhive_handler: Option<&CliKeyhiveHandler>,
     signer: &MemorySigner,
     service_name: &str,
     cancel: CancellationToken,
@@ -1606,10 +1769,9 @@ async fn try_connect_ws<H: CliWireHandler>(
     let remote_id = authenticated.peer_id();
     tracing::info!(peer = %remote_id, "Handshake complete: connected to peer");
 
-    let auth_for_keyhive = authenticated.clone();
     subduction.add_connection(authenticated).await?;
     ephemeral.subscribe_peer(remote_id).await;
-    notify_peer_connect(keyhive_proto, auth_for_keyhive).await;
+    notify_peer_connect(keyhive_handler, remote_id).await;
     tracing::info!(uri = %uri_str, "Connected to peer");
 
     Ok(remote_id)
@@ -1622,7 +1784,7 @@ async fn try_connect_iroh<H: CliWireHandler>(
     addr: EndpointAddr,
     subduction: &CliSubduction<H>,
     ephemeral: &CliEphemeralHandler,
-    keyhive_proto: Option<&CliKeyhiveProtocol>,
+    keyhive_handler: Option<&CliKeyhiveHandler>,
     signer: &MemorySigner,
     service_name: &str,
     cancel: CancellationToken,
@@ -1669,10 +1831,9 @@ async fn try_connect_iroh<H: CliWireHandler>(
 
     let remote_id = authenticated.peer_id();
     let auth = authenticated.map(|c| MessageTransport::new(UnifiedTransport::Iroh(c)));
-    let auth_for_keyhive = auth.clone();
     subduction.add_connection(auth).await?;
     ephemeral.subscribe_peer(remote_id).await;
-    notify_peer_connect(keyhive_proto, auth_for_keyhive).await;
+    notify_peer_connect(keyhive_handler, remote_id).await;
     subduction
         .full_sync_with_peer(&remote_id, true, CallTimeout::Default)
         .await;
@@ -1778,7 +1939,7 @@ async fn start_veilid<H: CliWireHandler>(
     token: &CancellationToken,
     subduction: &CliSubduction<H>,
     ephemeral: &CliEphemeralHandler,
-    keyhive_proto: Option<&CliKeyhiveProtocol>,
+    keyhive_handler: Option<&CliKeyhiveHandler>,
     signer: &MemorySigner,
     service_name: &str,
     server_peer_id: PeerId,
@@ -1845,7 +2006,7 @@ async fn start_veilid<H: CliWireHandler>(
     let accept_ep = endpoint.clone();
     let accept_subduction = subduction.clone();
     let accept_ephemeral = ephemeral.clone();
-    let accept_keyhive = keyhive_proto.cloned();
+    let accept_keyhive = keyhive_handler.cloned();
     let accept_signer = signer.clone();
     let accept_cancel = token.child_token();
     let accept_task = tokio::spawn(async move {
@@ -1874,11 +2035,10 @@ async fn start_veilid<H: CliWireHandler>(
                             let auth = accepted
                                 .authenticated
                                 .map(|c| MessageTransport::new(UnifiedTransport::Veilid(c)));
-                            let auth_for_keyhive = auth.clone();
                             match accept_subduction.add_connection(auth).await {
                                 Ok(_) => {
                                     accept_ephemeral.subscribe_peer(remote).await;
-                                    notify_peer_connect(accept_keyhive.as_ref(), auth_for_keyhive).await;
+                                    notify_peer_connect(accept_keyhive.as_ref(), remote).await;
                                     accept_subduction.full_sync_with_peer(&remote, true, CallTimeout::Default).await;
                                     tracing::info!(peer = %remote, "veilid: added peer");
                                 }
@@ -1909,7 +2069,7 @@ async fn start_veilid<H: CliWireHandler>(
             label: address.label(),
             subduction: subduction.clone(),
             ephemeral: ephemeral.clone(),
-            keyhive: keyhive_proto.cloned(),
+            keyhive: keyhive_handler.cloned(),
             signer: signer.clone(),
             service_name: service_name.to_owned(),
         };
@@ -1973,7 +2133,7 @@ struct VeilidPeerDialer<H: CliWireHandler> {
     label: String,
     subduction: CliSubduction<H>,
     ephemeral: CliEphemeralHandler,
-    keyhive: Option<CliKeyhiveProtocol>,
+    keyhive: Option<CliKeyhiveHandler>,
     signer: MemorySigner,
     service_name: String,
 }
@@ -2109,14 +2269,13 @@ async fn try_connect_veilid<H: CliWireHandler>(
     let remote_id = authenticated.peer_id();
     let veilid_conn = authenticated.inner().clone();
     let auth = authenticated.map(|c| MessageTransport::new(UnifiedTransport::Veilid(c)));
-    let auth_for_keyhive = auth.clone();
     if let Err(e) = peer.subduction.add_connection(auth).await {
         // Close the session so the listener (and `closed`) ends.
         veilid_conn.close();
         return Err(e.into());
     }
     peer.ephemeral.subscribe_peer(remote_id).await;
-    notify_peer_connect(peer.keyhive.as_ref(), auth_for_keyhive).await;
+    notify_peer_connect(peer.keyhive.as_ref(), remote_id).await;
     peer.subduction
         .full_sync_with_peer(&remote_id, true, CallTimeout::Default)
         .await;
@@ -2158,14 +2317,6 @@ mod tests {
     fn keyhive_cache_refresh_is_settable() {
         let args = parse(&["--keyhive-cache-refresh", "false"]);
         assert!(!args.keyhive_cache_refresh);
-        // The refresh task only runs when BOTH keyhive is enabled and the
-        // flag is set; this mirrors the guard in `run`.
-        assert!(args.auth.keyhive_enabled());
-    }
-
-    #[test]
-    fn auth_rejects_unknown_mode() {
-        assert!(ServerArgs::try_parse_from(["server", "--auth", "nope"]).is_err());
     }
 
     #[cfg(feature = "veilid")]

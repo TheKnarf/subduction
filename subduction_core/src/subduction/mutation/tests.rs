@@ -2,10 +2,12 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 mod hydration;
+mod store_failures;
 
 use crate::{
-    collections::bounded_sharded_map::BoundedShardedMap,
-    connection::test_utils::{TokioSpawn, test_signer},
+    connection::test_utils::{InstantTimeout, TokioSpawn, test_signer},
+    effects::config::Config,
+    minimized_tree_store::{MinimizedTreeStore, memory::MemoryMinimizedTreeStore},
     policy::open::OpenPolicy,
     storage::{
         fetcher::Fetcher,
@@ -28,12 +30,14 @@ use sedimentree_core::{
     loose_commit::{LooseCommit, id::CommitId},
     sedimentree::{Sedimentree, minimized::MinimizedSedimentree},
 };
-use subduction_crypto::{signed::Signed, verified_meta::VerifiedMeta};
+use subduction_crypto::{
+    signed::Signed, signer::memory::MemorySigner, verified_meta::VerifiedMeta,
+};
 
 // Primitive regressions admit inline; ownership tests below exercise the real
-// NodeTasks submission boundary, including cancellation and spawner rejection.
-async fn complete<Async, Store, Work, R, const SHARDS: usize>(
-    cache: &BoundedShardedMap<SedimentreeId, MinimizedSedimentree, SHARDS>,
+// StorageTasks submission boundary, including cancellation and spawner rejection.
+async fn complete<Async, Store, Trees, Work, R>(
+    cache: &Trees,
     fetcher: &Fetcher<Async, Store>,
     work: Work,
     update: Option<Sedimentree>,
@@ -41,43 +45,39 @@ async fn complete<Async, Store, Work, R, const SHARDS: usize>(
 where
     Async: FutureForm,
     Store: Storage<Async>,
+    Trees: MinimizedTreeStore<Async>,
     Work: Future<Output = Result<R, Store::Error>>,
 {
     fetcher
         .coordination()
         .track_mutation()
-        .persist(cache, work, update, None)
+        .persist::<Async, _, _, _, _>(cache, work, update, None)
         .await
 }
 
-type Cache = BoundedShardedMap<SedimentreeId, MinimizedSedimentree, 1>;
+type Cache = MemoryMinimizedTreeStore<1>;
+type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn, Cache>;
+
 type WatchedNode = crate::subduction::Subduction<
     'static,
     Sendable,
-    MemoryStorage,
+    Cfg,
     crate::connection::test_utils::MockConnection,
     crate::handler::sync::SyncHandler<
         Sendable,
-        MemoryStorage,
+        Cfg,
         crate::connection::test_utils::MockConnection,
-        OpenPolicy,
         CountLeadingZeroBytes,
-        crate::connection::test_utils::TokioSpawn,
-        1,
     >,
-    OpenPolicy,
-    subduction_crypto::signer::memory::MemorySigner,
-    crate::connection::test_utils::InstantTimeout,
-    crate::connection::test_utils::TokioSpawn,
     CountLeadingZeroBytes,
-    1,
 >;
 fn watched_node(backend: MemoryStorage) -> Arc<WatchedNode> {
     use crate::{
         connection::test_utils::{InstantTimeout, MockConnection, TokioSpawn},
         subduction::builder::SubductionBuilder,
     };
-    let (node, _handler, _listener, _manager) = SubductionBuilder::<_, _, _, _, _, _, 1>::new()
+    let (node, _handler, _listener, _manager) = SubductionBuilder::new()
+        .minimized_tree_store(Cache::new())
         .signer(test_signer())
         .storage(backend, Arc::new(OpenPolicy))
         .spawner(TokioSpawn)
@@ -85,8 +85,20 @@ fn watched_node(backend: MemoryStorage) -> Arc<WatchedNode> {
         .build::<Sendable, MockConnection>();
     node
 }
-async fn observed_event(stream: &mut crate::stored::StoredUpdates) -> crate::stored::StoredEvent {
-    tokio::time::timeout(core::time::Duration::from_secs(2), stream.next())
+// Ignore peer snapshots in legacy data-delivery assertions. Dedicated peer-state
+// tests consume the unfiltered stream and check snapshot ordering explicitly.
+async fn next_data(
+    stream: &mut crate::watch::WatchStream,
+) -> Option<Result<crate::watch::WatchEvent, crate::watch::LoadError>> {
+    loop {
+        match stream.next().await {
+            Some(Ok(crate::watch::WatchEvent::PeerStates { .. })) => {}
+            event => return event,
+        }
+    }
+}
+async fn observed_event(stream: &mut crate::watch::WatchStream) -> crate::watch::WatchEvent {
+    tokio::time::timeout(core::time::Duration::from_secs(2), next_data(stream))
         .await
         .expect("stream wakes")
         .expect("ongoing stream")
@@ -95,7 +107,7 @@ async fn observed_event(stream: &mut crate::stored::StoredUpdates) -> crate::sto
 
 #[tokio::test]
 async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_recovers() {
-    use crate::stored::{StoredEvent, StoredItem};
+    use crate::watch::{StoredItem, WatchEvent};
     for (fail, resident) in [(false, false), (false, true), (true, false), (true, true)] {
         let backend = MemoryStorage::new();
         let node = watched_node(backend.clone());
@@ -107,15 +119,18 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
         if resident {
             assert!(node.get_commits(ID).await.is_some());
         }
-        assert_eq!(node.sedimentrees.get_cloned(&ID).await.is_some(), resident);
+        assert_eq!(
+            node.minimized_tree_store.get_cloned(ID).await.is_some(),
+            resident
+        );
         let mut stream = node.load_and_watch(ID);
         assert!(matches!(
             observed_event(&mut stream).await,
-            StoredEvent::Item(_)
+            WatchEvent::Item(_)
         ));
         assert!(matches!(
             observed_event(&mut stream).await,
-            StoredEvent::StorageChecked
+            WatchEvent::StorageChecked
         ));
         let (started, release) = backend.gate_next_commit();
         let mut waiter = Box::pin(putter.save_commit(item(2).await));
@@ -125,7 +140,7 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
             .await
             .expect("backend effect before settlement");
         assert!(
-            stream.next().now_or_never().is_none(),
+            next_data(&mut stream).now_or_never().is_none(),
             "no publication before settlement"
         );
         drop(waiter);
@@ -136,14 +151,14 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
         if fail {
             assert!(matches!(
                 observed_event(&mut stream).await,
-                StoredEvent::RescanRequired
+                WatchEvent::RescanRequired
             ));
             let mut count = 0;
             loop {
                 match observed_event(&mut stream).await {
-                    StoredEvent::Item(_) => count += 1,
-                    StoredEvent::StorageChecked => break,
-                    StoredEvent::PeerSynced { .. } | StoredEvent::RescanRequired => {
+                    WatchEvent::Item(_) => count += 1,
+                    WatchEvent::StorageChecked => break,
+                    WatchEvent::PeerStates { .. } | WatchEvent::RescanRequired => {
                         panic!("ordered recovery")
                     }
                 }
@@ -152,13 +167,13 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
                 count, 2,
                 "recover partial effects, not just successful calls"
             );
-            assert!(node.sedimentrees.get_cloned(&ID).await.is_none());
+            assert!(node.minimized_tree_store.get_cloned(ID).await.is_none());
         } else {
-            let StoredEvent::Item(StoredItem::Commit(v)) = observed_event(&mut stream).await else {
+            let WatchEvent::Item(StoredItem::Commit(v)) = observed_event(&mut stream).await else {
                 panic!("settled item")
             };
             assert_eq!(v.payload().head(), CommitId::new([2; 32]));
-            let cached = node.sedimentrees.get_cloned(&ID).await;
+            let cached = node.minimized_tree_store.get_cloned(ID).await;
             if resident {
                 assert_eq!(cached.expect("resident").loose_commits().count(), 2);
             } else {
@@ -170,7 +185,7 @@ async fn watching_waits_for_cancelled_mutations_to_settle_then_publishes_or_reco
 
 #[tokio::test]
 async fn catch_up_waits_for_active_mutation_even_when_backend_bytes_are_already_visible() {
-    use crate::stored::StoredEvent;
+    use crate::watch::WatchEvent;
     let backend = MemoryStorage::new();
     let node = watched_node(backend.clone());
     let (started, release) = backend.gate_next_commit();
@@ -179,22 +194,22 @@ async fn catch_up_waits_for_active_mutation_even_when_backend_bytes_are_already_
     assert!(waiter.as_mut().now_or_never().is_none());
     started.recv().await.expect("unsettled effect");
     let mut stream = node.load_and_watch(ID);
-    assert!(stream.next().now_or_never().is_none());
+    assert!(next_data(&mut stream).now_or_never().is_none());
     drop(waiter);
     release.send(Ok(())).await.expect("settle");
     assert!(matches!(
         observed_event(&mut stream).await,
-        StoredEvent::Item(_)
+        WatchEvent::Item(_)
     ));
     assert!(matches!(
         observed_event(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
 }
 
 #[tokio::test]
 async fn scan_started_before_a_write_retries_instead_of_certifying_an_empty_view() {
-    use crate::stored::StoredEvent;
+    use crate::watch::WatchEvent;
     let backend = MemoryStorage::new();
     let node = watched_node(backend.clone());
     let (started, release) = backend.gate_next_scan();
@@ -207,18 +222,18 @@ async fn scan_started_before_a_write_retries_instead_of_certifying_an_empty_view
         .expect("concurrent mutation");
     release.send(Ok(())).await.expect("return old scan");
     assert!(
-        matches!(observed_event(&mut stream).await, StoredEvent::Item(_)),
+        matches!(observed_event(&mut stream).await, WatchEvent::Item(_)),
         "the old scan must retry before StorageChecked"
     );
     assert!(matches!(
         observed_event(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
 }
 
 #[tokio::test]
 async fn failed_snapshot_is_terminal_for_its_watch_not_mutation_admission() {
-    use crate::stored::LoadError;
+    use crate::watch::LoadError;
     let backend = MemoryStorage::new();
     let node = watched_node(backend.clone());
     let (started, release) = backend.gate_next_scan();
@@ -226,10 +241,10 @@ async fn failed_snapshot_is_terminal_for_its_watch_not_mutation_admission() {
     started.recv().await.expect("scan captured");
     release.send(Err(failure())).await.expect("read fails");
     assert!(matches!(
-        stream.next().await,
+        next_data(&mut stream).await,
         Some(Err(LoadError::Operation(_)))
     ));
-    assert!(stream.next().await.is_none());
+    assert!(next_data(&mut stream).await.is_none());
     node.storage
         .local_putter(ID)
         .save_commit(item(1).await)
@@ -239,15 +254,18 @@ async fn failed_snapshot_is_terminal_for_its_watch_not_mutation_admission() {
 
 #[tokio::test]
 async fn aborted_watch_driver_wakes_pending_read_and_does_not_end_mutation_admission() {
-    use crate::stored::{LoadError, StoredEvent};
+    use crate::watch::{LoadError, WatchEvent};
     let node = watched_node(MemoryStorage::new());
     let mut stream = node.load_and_watch(ID);
     assert!(matches!(
         observed_event(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     stream.abort_handle().abort();
-    assert!(matches!(stream.next().await, Some(Err(LoadError::Closed))));
+    assert!(matches!(
+        next_data(&mut stream).await,
+        Some(Err(LoadError::Closed))
+    ));
     node.storage
         .local_putter(ID)
         .save_commit(item(1).await)
@@ -300,7 +318,7 @@ async fn successful_cold_write_does_not_read_storage_or_populate_cache() {
     complete(&cache, &fetcher, persist(&fetcher, incoming), Some(update))
         .await
         .expect("a successful write must not depend on storage reads");
-    assert!(cache.get_cloned(&ID).await.is_none());
+    assert!(cache.get_cloned(ID).await.is_none());
     assert!(
         fetcher
             .coordination()
@@ -340,7 +358,7 @@ async fn successful_resident_write_updates_cache_without_reading_storage() {
         .expect("resident update needs no storage reads");
     assert_eq!(
         cache
-            .get_cloned(&ID)
+            .get_cloned(ID)
             .await
             .expect("still resident")
             .loose_commits()
@@ -359,7 +377,7 @@ async fn successful_resident_write_updates_cache_without_reading_storage() {
 
 #[tokio::test]
 async fn eviction_during_write_does_not_trigger_repopulation() {
-    let cache = Arc::new(Cache::new().with_capacity(1));
+    let cache = Cache::with_capacity(1);
     let backend = ProbeStorage::default();
     let storage = managed_with_cache(backend.clone(), cache.clone(), TokioSpawn);
     let fetcher = storage.local_fetcher(ID);
@@ -380,9 +398,9 @@ async fn eviction_during_write_does_not_trigger_repopulation() {
         async {
             // Force eviction after the mutation starts, before it completes.
             cache
-                .get_or_insert_with(other_id, MinimizedSedimentree::default)
+                .insert_if_absent(other_id, MinimizedSedimentree::default())
                 .await;
-            assert!(cache.get_cloned(&ID).await.is_none());
+            assert!(cache.get_cloned(ID).await.is_none());
             backend.fail(ID);
             persist(&fetcher, incoming).await
         },
@@ -390,8 +408,8 @@ async fn eviction_during_write_does_not_trigger_repopulation() {
     )
     .await
     .expect("eviction must not turn a successful write into a read failure");
-    assert!(cache.get_cloned(&ID).await.is_none());
-    assert!(cache.get_cloned(&other_id).await.is_some());
+    assert!(cache.get_cloned(ID).await.is_none());
+    assert!(cache.get_cloned(other_id).await.is_some());
     assert!(
         fetcher
             .coordination()
@@ -434,7 +452,7 @@ async fn partial_persistence_invalidates_a_resident_tree() {
     )
     .await;
     assert!(result.is_err());
-    let rebuilt = ingest::get_or_hydrate::<Sendable, _, _, _, 1>(
+    let rebuilt = ingest::get_or_hydrate::<Sendable, _, _, _, Cache>(
         &cache,
         &storage,
         &CountLeadingZeroBytes,
@@ -469,7 +487,7 @@ async fn partial_deletion_does_not_leave_phantom_cached_items() {
         .await
         .is_err()
     );
-    let rebuilt = ingest::get_or_hydrate::<Sendable, _, _, _, 1>(
+    let rebuilt = ingest::get_or_hydrate::<Sendable, _, _, _, Cache>(
         &cache,
         &storage,
         &CountLeadingZeroBytes,
@@ -482,11 +500,14 @@ async fn partial_deletion_does_not_leave_phantom_cached_items() {
 }
 
 #[tokio::test]
-async fn pre_failure_scan_cannot_reinstall_after_invalidation() {
+async fn pre_failure_scan_cannot_repopulate_after_invalidation() {
     let (storage, cache) = managed(MemoryStorage::new(), TokioSpawn);
     save(&cache, &storage, 1).await;
     let fetcher = storage.local_fetcher(ID);
-    let read = fetcher.coordination().prepare_cache_read(&cache).await;
+    let read = fetcher
+        .coordination()
+        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
+        .await;
     let old = ingest::load_tree(&fetcher).await.expect("scan");
     assert!(
         complete(
@@ -501,9 +522,9 @@ async fn pre_failure_scan_cannot_reinstall_after_invalidation() {
         .await
         .is_err()
     );
-    let stale = read.install(old, |_| ()).await;
-    assert!(stale.is_none(), "stale scan must retry, not reinstall");
-    assert!(cache.get_cloned(&ID).await.is_none());
+    let stale = read.populate(old, &mut |_| ()).await;
+    assert!(stale.is_none(), "stale scan must retry, not repopulate");
+    assert!(cache.get_cloned(ID).await.is_none());
     assert_eq!(
         ingest::read_cached(&cache, &fetcher, |tree| tree.loose_commits().count())
             .await
@@ -513,18 +534,29 @@ async fn pre_failure_scan_cannot_reinstall_after_invalidation() {
 }
 
 #[tokio::test]
-async fn scan_adopts_a_concurrently_completed_cache_entry() {
+async fn scan_overlapped_by_a_completed_write_retries_into_the_resident_entry() {
     let (storage, cache) = managed(MemoryStorage::new(), TokioSpawn);
     save(&cache, &storage, 1).await;
     let fetcher = storage.local_fetcher(ID);
-    let read = fetcher.coordination().prepare_cache_read(&cache).await;
+    let read = fetcher
+        .coordination()
+        .prepare_cache_read::<Sendable, _>(&cache, Some(()))
+        .await;
     let old = ingest::load_tree(&fetcher).await.expect("scan");
     save(&cache, &storage, 2).await;
-    let adopted = read.install(old, |tree| tree.loose_commits().count()).await;
+    let overlapped = read
+        .populate(old, &mut |tree| tree.loose_commits().count())
+        .await;
     assert_eq!(
-        adopted,
-        Some(Some(2)),
-        "use the resident value, not the old loaded copy"
+        overlapped, None,
+        "an overlapped scan must not populate its old copy"
+    );
+    assert_eq!(
+        ingest::read_cached(&cache, &fetcher, |tree| tree.loose_commits().count())
+            .await
+            .expect("read"),
+        Some(2),
+        "the retry sees the resident value, not the old loaded copy"
     );
 }
 
@@ -567,22 +599,19 @@ async fn cold_readers_all_wake_after_an_unsettled_mutation() {
     writing.await.expect("writer joins");
 }
 
-fn managed<Store, Sp>(
-    backend: Store,
-    spawner: Sp,
-) -> (StoragePowerbox<Store, OpenPolicy>, Arc<Cache>)
+fn managed<Store, Sp>(backend: Store, spawner: Sp) -> (StoragePowerbox<Store, OpenPolicy>, Cache)
 where
     Store: Storage<Sendable> + core::fmt::Debug + Send + Sync + 'static,
     Store::Error: Send + 'static,
     Sp: crate::spawn::Spawn<Sendable> + Clone + Send + Sync + 'static,
 {
-    let cache = Arc::new(Cache::new());
+    let cache = Cache::new();
     (managed_with_cache(backend, cache.clone(), spawner), cache)
 }
 
 fn managed_with_cache<Store, Sp>(
     backend: Store,
-    cache: Arc<Cache>,
+    cache: Cache,
     spawner: Sp,
 ) -> StoragePowerbox<Store, OpenPolicy>
 where
@@ -590,30 +619,13 @@ where
     Store::Error: Send + 'static,
     Sp: crate::spawn::Spawn<Sendable> + Clone + Send + Sync + 'static,
 {
-    use crate::{
-        connection::test_utils::MockConnection, handler::sync::SyncHandler, subduction::NodeTasks,
-    };
-    use subduction_crypto::signer::memory::MemorySigner;
-    type Hdl<Store> = SyncHandler<
-        Sendable,
-        Store,
-        MockConnection,
-        OpenPolicy,
-        CountLeadingZeroBytes,
-        TokioSpawn,
-        1,
-    >;
-    <Sendable as NodeTasks<
-        'static,
-        Store,
-        MockConnection,
-        crate::connection::message::SyncMessage,
-        Hdl<Store>,
-        OpenPolicy,
-        MemorySigner,
-        CountLeadingZeroBytes,
-        1,
-    >>::storage_powerbox(backend, Arc::new(OpenPolicy), cache, spawner)
+    use crate::subduction::StorageTasks;
+    <Sendable as StorageTasks<Store, OpenPolicy, Cache>>::storage_powerbox(
+        backend,
+        Arc::new(OpenPolicy),
+        cache,
+        spawner,
+    )
 }
 async fn settled(fetcher: &Fetcher<Sendable, MemoryStorage>) {
     let _attempt = fetcher.coordination().prepare_read().await;
@@ -642,7 +654,7 @@ async fn cancelled_waiter_does_not_abandon_resident_cache_completion() {
     settled(&putter.as_fetcher()).await;
     assert_eq!(
         cache
-            .get_cloned(&ID)
+            .get_cloned(ID)
             .await
             .expect("resident")
             .loose_commits()
@@ -674,7 +686,7 @@ async fn cancelled_waiter_still_invalidates_after_late_partial_failure() {
     let fetcher = putter.as_fetcher();
     settled(&fetcher).await;
     assert!(
-        cache.get_cloned(&ID).await.is_none(),
+        cache.get_cloned(ID).await.is_none(),
         "repair must not rely on eviction"
     );
     assert_eq!(
@@ -755,7 +767,8 @@ async fn forced_driver_loss_ends_validity_not_backend_effects() {
     let mut waiter = Box::pin(putter.save_commit(item(1).await));
     assert!(waiter.as_mut().now_or_never().is_none());
     started.recv().await.expect("effect started");
-    spawner.0.lock().first().expect("tracked").abort();
+    // The first spawn is the mutation worker; the last is this write's task.
+    spawner.0.lock().last().expect("tracked").abort();
     assert!(matches!(waiter.await, Err(MutationError::Closed)));
     assert!(storage.state.closed());
     assert!(
@@ -778,7 +791,8 @@ async fn cloned_powerboxes_manage_capabilities_from_the_first_write() {
         .save_commit(item(1).await)
         .await
         .expect("first write");
-    assert_eq!(spawner.0.lock().len(), 1, "first write uses the runner");
+    // The first write starts the mutation worker, which spawns its task.
+    assert_eq!(spawner.0.lock().len(), 2, "first write uses the worker");
     ingest::read_cached(&cache, &putter.as_fetcher(), |_| ())
         .await
         .expect("warm cache")
@@ -788,10 +802,10 @@ async fn cloned_powerboxes_manage_capabilities_from_the_first_write() {
         .save_commit(item(2).await)
         .await
         .expect("second write");
-    assert_eq!(spawner.0.lock().len(), 2);
+    assert_eq!(spawner.0.lock().len(), 3, "one task per write");
     assert_eq!(
         cache
-            .get_cloned(&ID)
+            .get_cloned(ID)
             .await
             .expect("resident")
             .loose_commits()
@@ -804,39 +818,25 @@ async fn cloned_powerboxes_manage_capabilities_from_the_first_write() {
         putter.save_commit(item(3).await).await,
         Err(crate::storage::mutation::MutationError::Closed)
     ));
-    assert_eq!(spawner.0.lock().len(), 2, "clones share shutdown state");
+    assert_eq!(spawner.0.lock().len(), 3, "clones share shutdown state");
 }
 
 #[tokio::test]
 async fn local_execution_owns_completion_without_a_network_listener() {
-    use crate::{
-        connection::test_utils::{ChannelMockConnection, TokioSpawn},
-        handler::sync::SyncHandler,
-        subduction::NodeTasks,
-    };
+    use crate::{connection::test_utils::TokioSpawn, subduction::StorageTasks};
     use future_form::Local;
-    use subduction_crypto::signer::memory::MemorySigner;
-    type Conn = ChannelMockConnection<crate::connection::message::SyncMessage>;
-    type Hdl =
-        SyncHandler<Local, MemoryStorage, Conn, OpenPolicy, CountLeadingZeroBytes, TokioSpawn, 1>;
     tokio::task::LocalSet::new()
         .run_until(async {
             let backend = MemoryStorage::new();
             let (started, release) = backend.gate_next_commit();
-            let cache = Arc::new(Cache::new());
-            let storage = <Local as NodeTasks<
-                'static,
-                MemoryStorage,
-                Conn,
-                crate::connection::message::SyncMessage,
-                Hdl,
-                OpenPolicy,
-                MemorySigner,
-                CountLeadingZeroBytes,
-                1,
-            >>::storage_powerbox(
-                backend, Arc::new(OpenPolicy), cache.clone(), TokioSpawn
-            );
+            let cache = Cache::new();
+            let storage =
+                <Local as StorageTasks<MemoryStorage, OpenPolicy, Cache>>::storage_powerbox(
+                    backend,
+                    Arc::new(OpenPolicy),
+                    cache.clone(),
+                    TokioSpawn,
+                );
             let putter = storage.local_putter(ID);
             let mut waiter = Box::pin(putter.save_commit(item(1).await));
             assert!(waiter.as_mut().now_or_never().is_none());
@@ -846,7 +846,7 @@ async fn local_execution_owns_completion_without_a_network_listener() {
             let fetcher = putter.as_fetcher();
             let _attempt = fetcher.coordination().prepare_read().await;
             assert!(
-                cache.get_cloned(&ID).await.is_none(),
+                cache.get_cloned(ID).await.is_none(),
                 "cold write stays uncached"
             );
             assert!(!storage.state.closed(), "owned task completed normally");

@@ -20,12 +20,13 @@ use std::{
 };
 
 use future_form::Sendable;
-use rand::RngCore;
+use rand::Rng;
 use sedimentree_core::{
     blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId, loose_commit::id::CommitId,
 };
 use subduction_core::{
     connection::test_utils::TokioSpawn,
+    effects::config::Config,
     handler::sync::SyncHandler,
     handshake::audience::{Audience, DiscoveryId},
     nonce_cache::NonceCache,
@@ -51,24 +52,15 @@ const REQUEST_TIMEOUT: CallTimeout = CallTimeout::TimeoutMillis(5_000);
 const HANDSHAKE_MAX_DRIFT: Duration = Duration::from_secs(60);
 const SERVICE_NAME: &str = "test-service";
 
+type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, FuturesTimerTimeout, TokioSpawn>;
+
 type TestSubduction = Arc<
     Subduction<
         'static,
         Sendable,
-        MemoryStorage,
+        Cfg,
         MessageTransport<HttpLongPollTransport>,
-        SyncHandler<
-            Sendable,
-            MemoryStorage,
-            MessageTransport<HttpLongPollTransport>,
-            OpenPolicy,
-            CountLeadingZeroBytes,
-            TokioSpawn,
-        >,
-        OpenPolicy,
-        MemorySigner,
-        FuturesTimerTimeout,
-        TokioSpawn,
+        SyncHandler<Sendable, Cfg, MessageTransport<HttpLongPollTransport>, CountLeadingZeroBytes>,
         CountLeadingZeroBytes,
     >,
 >;
@@ -92,7 +84,7 @@ fn signer(seed: u8) -> MemorySigner {
 
 fn random_commit_id() -> CommitId {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     CommitId::new(bytes)
 }
 
@@ -345,7 +337,7 @@ async fn connected_client_known_peer(
 
 fn random_blob() -> Blob {
     let mut bytes = [0u8; 64];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     Blob::new(bytes.to_vec())
 }
 
@@ -501,7 +493,7 @@ async fn large_message_handling() -> TestResult {
 
     // 1 MB blob
     let mut large_data = vec![0u8; 1_000_000];
-    rand::thread_rng().fill_bytes(&mut large_data);
+    rand::rng().fill_bytes(&mut large_data);
     let blob = Blob::new(large_data);
 
     client

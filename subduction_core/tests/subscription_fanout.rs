@@ -23,6 +23,7 @@ use subduction_core::{
         message::{BatchSyncRequest, RequestId, SyncMessage},
         test_utils::{ChannelMockConnection, ChannelTransport, InstantTimeout, TokioSpawn},
     },
+    effects::config::Config,
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, open::OpenPolicy, storage::StoragePolicy},
@@ -36,17 +37,15 @@ use testresult::TestResult;
 
 type Conn = MessageTransport<ChannelTransport>;
 
+type Cfg<P> = Config<MemoryStorage, P, MemorySigner, InstantTimeout, TokioSpawn>;
+
 type Node<P> = Arc<
     Subduction<
         'static,
         Sendable,
-        MemoryStorage,
+        Cfg<P>,
         Conn,
-        SyncHandler<Sendable, MemoryStorage, Conn, P, CountLeadingZeroBytes, TokioSpawn>,
-        P,
-        MemorySigner,
-        InstantTimeout,
-        TokioSpawn,
+        SyncHandler<Sendable, Cfg<P>, Conn, CountLeadingZeroBytes>,
     >,
 >;
 
@@ -141,7 +140,7 @@ fn make_signer(seed: u8) -> MemorySigner {
 
 /// Policy bounds `Subduction` needs in a `Sendable` (tokio) test harness.
 trait TestPolicy:
-    ConnectionPolicy<Sendable>
+    ConnectionPolicy<Sendable, ConnectionDisallowed: Send>
     + StoragePolicy<Sendable, FetchDisallowed: Send, PutDisallowed: Send>
     + Send
     + Sync
@@ -150,7 +149,7 @@ trait TestPolicy:
 }
 
 impl<P> TestPolicy for P where
-    P: ConnectionPolicy<Sendable>
+    P: ConnectionPolicy<Sendable, ConnectionDisallowed: Send>
         + StoragePolicy<Sendable, FetchDisallowed: Send, PutDisallowed: Send>
         + Send
         + Sync
@@ -330,7 +329,7 @@ async fn add_commit_pushes_only_to_authorized_subscribers() -> TestResult {
 /// cannot distinguish one delivery from several.
 #[tokio::test]
 async fn add_commit_sends_one_frame_per_commit_to_a_subscriber() -> TestResult {
-    let (a, _handler, listener, manager) = SubductionBuilder::<_, _, _, _, _, _, 256>::new()
+    let (a, _handler, listener, manager) = SubductionBuilder::new()
         .signer(make_signer(8))
         .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
         .spawner(TokioSpawn)

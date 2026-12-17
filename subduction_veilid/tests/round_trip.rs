@@ -19,12 +19,13 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use common::{eventually, init_tracing, start_endpoint, step};
 use future_form::Sendable;
-use rand::RngCore;
+use rand::Rng;
 use sedimentree_core::{
     blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId, loose_commit::id::CommitId,
 };
 use subduction_core::{
     connection::test_utils::TokioSpawn,
+    effects::config::Config,
     handler::sync::SyncHandler,
     handshake::audience::{Audience, DiscoveryId},
     nonce_cache::NonceCache,
@@ -45,24 +46,15 @@ use testresult::TestResult;
 const REQUEST_TIMEOUT: CallTimeout = CallTimeout::TimeoutMillis(10_000);
 const HANDSHAKE_MAX_DRIFT: Duration = Duration::from_secs(60);
 
+type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, FuturesTimerTimeout, TokioSpawn>;
+
 type TestSubduction = Arc<
     Subduction<
         'static,
         Sendable,
-        MemoryStorage,
+        Cfg,
         MessageTransport<VeilidTransport>,
-        SyncHandler<
-            Sendable,
-            MemoryStorage,
-            MessageTransport<VeilidTransport>,
-            OpenPolicy,
-            CountLeadingZeroBytes,
-            TokioSpawn,
-        >,
-        OpenPolicy,
-        MemorySigner,
-        FuturesTimerTimeout,
-        TokioSpawn,
+        SyncHandler<Sendable, Cfg, MessageTransport<VeilidTransport>, CountLeadingZeroBytes>,
         CountLeadingZeroBytes,
     >,
 >;
@@ -73,13 +65,13 @@ fn signer(seed: u8) -> MemorySigner {
 
 fn random_commit_id() -> CommitId {
     let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rand_core::UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut bytes);
     CommitId::new(bytes)
 }
 
 fn random_blob(size: usize) -> Blob {
     let mut bytes = vec![0u8; size];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rand_core::UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut bytes);
     Blob::new(bytes)
 }
 

@@ -70,6 +70,10 @@ use subduction_crypto::verified_meta::VerifiedMeta;
 #[allow(clippy::type_complexity)]
 pub trait Storage<Async: FutureForm + ?Sized> {
     /// The error type for storage operations.
+    ///
+    /// [`HasStorage::StorageError`] mirrors these bounds; change both together.
+    ///
+    /// [`HasStorage::StorageError`]: crate::effects::storage::HasStorage::StorageError
     type Error: core::error::Error;
 
     // ==================== Sedimentree IDs ====================
@@ -329,10 +333,10 @@ pub trait Storage<Async: FutureForm + ?Sized> {
 /// Fallback for [`Storage::load_loose_commit_metas`]: load the full commits
 /// and drop their blobs.
 ///
-/// Backends without a cheaper metadata-only read path (e.g. `JsStorage`, or
-/// delegating wrappers) implement the trait method as a one-line call to
-/// this. There is no I/O win — the blobs are still read — but it keeps the
-/// fallback in one place and matches the optimized backends' set semantics.
+/// Backends without a cheaper metadata-only read path (e.g., delegating
+/// wrappers) implement the trait method as a one-line call to this. There is
+/// no I/O win — the blobs are still read — but it keeps the fallback in one
+/// place and matches the optimized backends' set semantics.
 ///
 /// # Errors
 ///

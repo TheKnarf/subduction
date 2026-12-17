@@ -21,6 +21,7 @@ use sedimentree_core::{
 use subduction_core::{
     authenticated::{Authenticated, Direction},
     connection::test_utils::{ChannelTransport, InstantTimeout, TokioSpawn},
+    effects::config::Config,
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::open::OpenPolicy,
@@ -34,22 +35,11 @@ use testresult::TestResult;
 
 type Conn = MessageTransport<ChannelTransport>;
 
-type TestSyncHandler =
-    SyncHandler<Sendable, MemoryStorage, Conn, OpenPolicy, CountLeadingZeroBytes, TokioSpawn>;
+type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn>;
 
-type TestSubduction = Arc<
-    Subduction<
-        'static,
-        Sendable,
-        MemoryStorage,
-        Conn,
-        TestSyncHandler,
-        OpenPolicy,
-        MemorySigner,
-        InstantTimeout,
-        TokioSpawn,
-    >,
->;
+type TestSyncHandler = SyncHandler<Sendable, Cfg, Conn, CountLeadingZeroBytes>;
+
+type TestSubduction = Arc<Subduction<'static, Sendable, Cfg, Conn, TestSyncHandler>>;
 
 fn make_signer(seed: u8) -> MemorySigner {
     MemorySigner::from_bytes(&[seed; 32])
@@ -400,23 +390,10 @@ impl DepthMetric for AlwaysDeep {
 
 type DeepConn = MessageTransport<ChannelTransport>;
 
-type DeepSyncHandler =
-    SyncHandler<Sendable, MemoryStorage, DeepConn, OpenPolicy, AlwaysDeep, TokioSpawn>;
+type DeepSyncHandler = SyncHandler<Sendable, Cfg, DeepConn, AlwaysDeep>;
 
-type DeepSubduction = Arc<
-    Subduction<
-        'static,
-        Sendable,
-        MemoryStorage,
-        DeepConn,
-        DeepSyncHandler,
-        OpenPolicy,
-        MemorySigner,
-        InstantTimeout,
-        TokioSpawn,
-        AlwaysDeep,
-    >,
->;
+type DeepSubduction =
+    Arc<Subduction<'static, Sendable, Cfg, DeepConn, DeepSyncHandler, AlwaysDeep>>;
 
 fn make_deep_node(signer: MemorySigner) -> DeepSubduction {
     let (sd, _handler, listener, manager) = SubductionBuilder::new()
@@ -608,7 +585,7 @@ async fn sync_with_real_minimize_pruning() -> TestResult {
 ///
 /// To make the cold-tree condition deterministic regardless of shard/hash
 /// distribution, the target documents are *explicitly* evicted from Alice's
-/// resident cache (`sedimentrees().remove`) — they remain in durable storage —
+/// resident store (`minimized_tree_store().evict`) — they remain in durable storage —
 /// before syncing.
 #[tokio::test]
 async fn full_sync_with_peer_includes_evicted_documents() -> TestResult {
@@ -650,9 +627,13 @@ async fn full_sync_with_peer_includes_evicted_documents() -> TestResult {
     // resident cache (they stay in storage), creating the cold-tree condition
     // a resident-only enumeration would skip.
     for sed_id in &doc_ids[..EVICT_BELOW as usize] {
-        alice.sedimentrees().remove(sed_id).await;
+        alice.minimized_tree_store().evict(*sed_id).await;
         assert!(
-            alice.sedimentrees().get_cloned(sed_id).await.is_none(),
+            alice
+                .minimized_tree_store()
+                .get_cloned(*sed_id)
+                .await
+                .is_none(),
             "target document must be non-resident after explicit eviction"
         );
     }

@@ -1,6 +1,6 @@
 [package]
 name = "subduction_websocket"
-version = "0.15.0"
+version = "0.16.0"
 description = "WebSocket transport layer for the Subduction sync protocol"
 
 categories = ["web-programming"]
@@ -98,6 +98,7 @@ std = [
   "futures-util/std",
   "rand/std",
   "rand/std_rng",
+  "rand/thread_rng",
   "sedimentree_core/std",
   "subduction_core/system_time",
   "thiserror/std",

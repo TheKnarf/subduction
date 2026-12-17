@@ -66,41 +66,54 @@ pub(crate) mod ingest;
 #[cfg(test)]
 mod mutation;
 pub(crate) mod peers;
-mod stored;
+mod snapshot;
+mod watch_driver;
 pub use peers::{SendPushes, upstream_peers};
+use watch_driver::RoundOutcome;
 pub(crate) mod spawn_guard;
 pub mod upstream_fetch;
 
 use crate::{
     authenticated::Authenticated,
-    collections::bounded_sharded_map::BoundedShardedMap,
     connection::{
         Connection,
         backoff::Backoff,
         id::ConnectionId,
         managed::{CallError, ManagedCall, ManagedConnection},
-        manager::{Command, ConnectionManager, QueuedDispatch, RunManager},
+        manager::{Command, ConnectionManager, ManagerFuture, QueuedDispatch, RunManager},
         message::{
             BatchSyncRequest, DataRequestRejected, RequestedData, SyncDiff, SyncMessage,
             SyncResult, TryAsBatchSyncResponse, TryAsSubscribeRequest,
         },
         stats::{SendCount, SyncStats},
     },
+    effects::{
+        Effects, LocalEffects, SendableEffects, config::Config, policy::ConnectionDisallowed,
+    },
     handler::Handler,
     handshake::audience::DiscoveryId,
+    minimized_tree_store::MinimizedTreeStore,
     multiplexer::Multiplexer,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     remote_heads::{RemoteHeads, RemoteHeadsNotifier},
     spawn::Spawn,
-    storage::{fetcher::Fetcher, powerbox::StoragePowerbox, putter::Putter, traits::Storage},
+    storage::{
+        fetcher::Fetcher,
+        mutation::{MutationError, Request, SpawnWorker, Submission},
+        powerbox::StoragePowerbox,
+        putter::Putter,
+        state::{StorageState, cache::Resident},
+        traits::Storage,
+    },
     timeout::{Timeout, call::CallTimeout},
+    watch::WatchStream,
 };
 use alloc::{collections::BTreeSet, string::ToString, sync::Arc, vec::Vec};
 use async_channel::{Sender, bounded};
 use async_lock::{Mutex, SemaphoreGuardArc};
-use core::{marker::PhantomData, time::Duration};
+use core::{fmt::Debug, marker::PhantomData, time::Duration};
 use dispatch_completion::{DispatchCompletion, DispatchOutcome};
 use error::{
     AddConnectionError, IoError, ListenError, SendRequestedDataError, Unauthorized, WriteError,
@@ -109,7 +122,7 @@ use fragment_batch_item::FragmentBatchItem;
 use future_form::{FutureForm, Local, Sendable, future_form};
 use futures::{
     FutureExt, StreamExt,
-    future::try_join_all,
+    future::{Either, select, try_join_all},
     stream::{AbortHandle, AbortRegistration, Abortable, FuturesUnordered},
 };
 use listener_future::ListenerFuture;
@@ -129,7 +142,7 @@ use sedimentree_core::{
     fragment::Fragment,
     id::SedimentreeId,
     loose_commit::{LooseCommit, id::CommitId},
-    sedimentree::{FingerprintResolver, Sedimentree, minimized::MinimizedSedimentree},
+    sedimentree::{FingerprintResolver, Sedimentree},
 };
 use spawn_guard::AbortOnDrop;
 use subduction_crypto::{
@@ -146,29 +159,20 @@ pub const CONNECTION_CLOSED_CHANNEL_CAPACITY: usize = 32;
 #[allow(clippy::type_complexity)]
 pub struct Subduction<
     'a,
-    Async: SubductionFutureForm<'a, Store, Conn, Hdl::Message, Auth, Sign, Metric, SHARDS>,
-    Store: Storage<Async>,
+    Async: SubductionFutureForm<'a, Conn, Hdl::Message>,
+    E: Effects<Async>,
     Conn: Connection<Async, Hdl::Message> + PartialEq + Clone + 'static,
     Hdl: Handler<Async, Conn>,
-    Auth: ConnectionPolicy<Async> + StoragePolicy<Async>,
-    Sign: Signer<Async>,
-    Timer: Timeout<Async> + Clone,
-    // `Clone` is required transitively (the struct derives `Clone` and stores
-    // `spawner: Sp`); stating it here keeps the struct signature consistent
-    // with the `Sp: Clone` bounds on `new()` / `SubductionBuilder::build()`
-    // and improves error messages.
-    Sp: Spawn<Async> + Clone,
     Metric: DepthMetric = CountLeadingZeroBytes,
-    const SHARDS: usize = 256,
 > {
     handler: Arc<Hdl>,
-    signer: Sign,
+    signer: E::Signer,
     discovery_id: Option<DiscoveryId>,
 
-    timer: Timer,
+    timer: E::Timer,
     depth_metric: Metric,
-    sedimentrees: Arc<BoundedShardedMap<SedimentreeId, MinimizedSedimentree, SHARDS>>,
-    storage: StoragePowerbox<Store, Auth, Async>,
+    minimized_tree_store: E::MinimizedTreeStore,
+    storage: StoragePowerbox<E::Storage, E::Policy, Async>,
 
     /// Active connections, keyed by peer ID.
     ///
@@ -241,25 +245,34 @@ pub struct Subduction<
     /// Runtime spawner, retained so post-construction operations (the
     /// per-document cold-start fan-out) can spawn onto the worker pool.
     /// On `Sendable` this is `tokio::spawn`; on `Local`, `spawn_local`.
-    spawner: Sp,
+    spawner: E::Spawner,
 
     _phantom: core::marker::PhantomData<&'a Async>,
 }
 
 impl<
     'a,
-    Async: SubductionFutureForm<'a, Store, Conn, Hdl::Message, Auth, Sign, Metric, SHARDS> + 'static,
+    Async: SubductionFutureForm<'a, Conn, Hdl::Message>
+        + NodeTasks<
+            'a,
+            Config<Store, Policy, Sign, Timer, Sp, Trees>,
+            Conn,
+            Hdl::Message,
+            Hdl,
+            Metric,
+        > + 'static,
     Store: Storage<Async>,
-    Conn: Connection<Async, Hdl::Message> + PartialEq + 'a,
-    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier,
-    Auth: ConnectionPolicy<Async> + StoragePolicy<Async>,
+    Policy: ConnectionPolicy<Async> + StoragePolicy<Async>,
     Sign: Signer<Async>,
-    Timer: Timeout<Async> + Clone,
-    Sp: Spawn<Async> + Clone,
+    Timer: Timeout<Async> + Clone + 'static,
+    Sp: Spawn<Async> + Clone + Send + Sync + 'static,
+    Trees: MinimizedTreeStore<Async>,
+    Conn: Connection<Async, Hdl::Message> + PartialEq + 'a,
+    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
     Metric: DepthMetric,
-    const SHARDS: usize,
-> Subduction<'a, Async, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>
+> Subduction<'a, Async, Config<Store, Policy, Sign, Timer, Sp, Trees>, Conn, Hdl, Metric>
 where
+    'a: 'static,
     Hdl::Message: From<SyncMessage>,
     Hdl::HandlerError: Into<ListenError<Async, Store, Conn, Hdl::Message>>,
     ManagedConnection<Conn, Async, Timer>: ManagedCall<
@@ -270,44 +283,53 @@ where
 {
     /// Initialize a new `Subduction` instance.
     ///
-    /// The caller constructs all shared state (`sedimentrees`, `connections`,
+    /// The caller constructs all shared state (the minimized tree store, `connections`,
     /// `subscriptions`, `storage`) and the `handler`
     /// externally, then passes them in. This lets the handler hold its own
     /// `Arc` clones of whatever shared state it needs.
     ///
     /// For the standard sync protocol, pass a [`SyncHandler`] constructed
     /// from the same `Arc`s. Create the powerbox with
-    /// [`NodeTasks::storage_powerbox`], using this node's cache and spawner.
+    /// [`StorageTasks::storage_powerbox`], using this node's tree store and spawner.
     /// Use a fresh powerbox for each node; clones are for sharing with its handlers.
     /// Backends and errors need `'static` for node-owned mutation tasks.
     ///
     /// # Example
     ///
     /// ```ignore
-    /// let sedimentrees = Arc::new(BoundedShardedMap::new());
+    /// type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn>;
+    ///
+    /// let minimized_tree_store = MemoryMinimizedTreeStore::new();
     /// let connections = Arc::new(Mutex::new(Map::new()));
     /// let subscriptions = Arc::new(Mutex::new(Map::new()));
-    /// let storage = Async::storage_powerbox(
-    ///     storage, Arc::new(policy), sedimentrees.clone(), spawner.clone(),
+    /// let storage = <Sendable as StorageTasks<MemoryStorage, OpenPolicy, MemoryMinimizedTreeStore>>::storage_powerbox(
+    ///     MemoryStorage::new(), Arc::new(OpenPolicy), minimized_tree_store.clone(), spawner.clone(),
     /// );
     ///
-    /// let handler = Arc::new(SyncHandler::new(
-    ///     sedimentrees.clone(),
+    /// // A handler only fixes some of the effects slots, so name its type.
+    /// type Hdl = SyncHandler<Sendable, Cfg, MyConnection, CountLeadingZeroBytes>;
+    ///
+    /// let handler: Arc<Hdl> = Arc::new(SyncHandler::new(
+    ///     minimized_tree_store.clone(),
     ///     connections.clone(),
     ///     subscriptions.clone(),
     ///     storage.clone(),
     ///     depth_metric.clone(),
+    ///     spawner.clone(),
     /// ));
     ///
     /// let (sd, listener, manager) = Subduction::new(
     ///     handler,
     ///     discovery_id,
     ///     signer,
-    ///     sedimentrees,
+    ///     minimized_tree_store,
     ///     connections,
     ///     subscriptions,
     ///     storage,
-    ///     nonce_cache,
+    ///     PeerCounter::default(),
+    ///     NonceCache::default(),
+    ///     timer,
+    ///     DEFAULT_ROUNDTRIP_TIMEOUT,
     ///     depth_metric,
     ///     spawner,
     /// );
@@ -317,25 +339,81 @@ where
         handler: Arc<Hdl>,
         discovery_id: Option<DiscoveryId>,
         signer: Sign,
-        sedimentrees: Arc<BoundedShardedMap<SedimentreeId, MinimizedSedimentree, SHARDS>>,
+        minimized_tree_store: Trees,
         connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
         subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
-        storage: StoragePowerbox<Store, Auth, Async>,
+        storage: StoragePowerbox<Store, Policy, Async>,
         send_counter: PeerCounter,
         nonce_cache: NonceCache,
         timer: Timer,
         default_roundtrip_timeout: Duration,
         depth_metric: Metric,
         spawner: Sp,
-    ) -> (
-        Arc<Self>,
-        ListenerFuture<'a, Async, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>,
-        crate::connection::manager::ManagerFuture<Async>,
-    )
+    ) -> (Arc<Self>, ListenerFuture<'a, Async>, ManagerFuture<Async>) {
+        Self::with_effects(
+            handler,
+            discovery_id,
+            signer,
+            minimized_tree_store,
+            connections,
+            subscriptions,
+            storage,
+            send_counter,
+            nonce_cache,
+            timer,
+            default_roundtrip_timeout,
+            depth_metric,
+            spawner,
+        )
+    }
+}
+
+impl<
+    'a,
+    Async: SubductionFutureForm<'a, Conn, Hdl::Message> + 'static,
+    E: Effects<Async>,
+    Conn: Connection<Async, Hdl::Message> + PartialEq + 'a,
+    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
+    Metric: DepthMetric,
+> Subduction<'a, Async, E, Conn, Hdl, Metric>
+where
+    Hdl::Message: From<SyncMessage>,
+    Hdl::HandlerError: Into<ListenError<Async, E::Storage, Conn, Hdl::Message>>,
+    ManagedConnection<Conn, Async, E::Timer>: ManagedCall<
+            Async,
+            Hdl::Message,
+            SendError = <Conn as Connection<Async, Hdl::Message>>::SendError,
+        >,
+{
+    /// Initialize a node whose [`Effects`] type is named explicitly.
+    ///
+    /// [`new`](Self::new) covers the stock [`Config`]. Use this for an
+    /// [`Effects`] implementation of your own. The effects type can't be
+    /// inferred from the components, so name the node type:
+    ///
+    /// ```ignore
+    /// type Node = Subduction<'static, Sendable, ServerEffects, MyConnection, MyHandler>;
+    ///
+    /// let (sd, listener, manager) = Node::with_effects(handler, discovery_id, signer, /* ... */);
+    /// ```
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn with_effects(
+        handler: Arc<Hdl>,
+        discovery_id: Option<DiscoveryId>,
+        signer: E::Signer,
+        minimized_tree_store: E::MinimizedTreeStore,
+        connections: Arc<Mutex<Map<PeerId, NonEmpty<Authenticated<Conn, Async>>>>>,
+        subscriptions: Arc<Mutex<Map<SedimentreeId, Set<PeerId>>>>,
+        storage: StoragePowerbox<E::Storage, E::Policy, Async>,
+        send_counter: PeerCounter,
+        nonce_cache: NonceCache,
+        timer: E::Timer,
+        default_roundtrip_timeout: Duration,
+        depth_metric: Metric,
+        spawner: E::Spawner,
+    ) -> (Arc<Self>, ListenerFuture<'a, Async>, ManagerFuture<Async>)
     where
-        Async: NodeTasks<'a, Store, Conn, Hdl::Message, Hdl, Auth, Sign, Metric, SHARDS>,
-        Timer: Send + Sync + 'a,
-        Sp: Clone + Send + Sync + 'static,
+        Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
         'a: 'static,
     {
         tracing::info!("initializing Subduction instance");
@@ -346,14 +424,15 @@ where
         let (closed_sender, closed_receiver) =
             async_channel::bounded(CONNECTION_CLOSED_CHANNEL_CAPACITY);
         let stored_spawner = spawner.clone();
-        let manager = ConnectionManager::<Async, Authenticated<Conn, Async>, Hdl::Message, Sp>::new(
-            spawner,
-            manager_receiver,
-            queue_sender,
-            response_sender,
-            |msg: &Hdl::Message| msg.try_as_batch_sync_response().is_some(),
-            closed_sender,
-        );
+        let manager =
+            ConnectionManager::<Async, Authenticated<Conn, Async>, Hdl::Message, E::Spawner>::new(
+                spawner,
+                manager_receiver,
+                queue_sender,
+                response_sender,
+                |msg: &Hdl::Message| msg.try_as_batch_sync_response().is_some(),
+                closed_sender,
+            );
 
         let (abort_manager_handle, abort_manager_reg) = AbortHandle::new_pair();
         let (abort_listener_handle, abort_listener_reg) = AbortHandle::new_pair();
@@ -365,7 +444,7 @@ where
             timer,
             default_roundtrip_timeout,
             depth_metric,
-            sedimentrees,
+            minimized_tree_store,
             connections,
             connections_changed: Arc::new(event_listener::Event::new()),
             multiplexers: Arc::new(Mutex::new(MultiplexerMap::new())),
@@ -391,10 +470,8 @@ where
 
         (
             sd.clone(),
-            ListenerFuture::<'a, Async, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>::new(
-                Async::start_listener(sd, abort_listener_reg),
-            ),
-            crate::connection::manager::ManagerFuture::new(abortable_manager),
+            ListenerFuture::<'a, Async>::new(Async::start_listener(sd, abort_listener_reg)),
+            ManagerFuture::new(abortable_manager),
         )
     }
 
@@ -410,7 +487,7 @@ where
     ///
     /// Use this for signing handshake challenges/responses.
     #[must_use]
-    pub const fn signer(&self) -> &Sign {
+    pub const fn signer(&self) -> &E::Signer {
         &self.signer
     }
 
@@ -531,6 +608,11 @@ where
         let peer_id = conn.peer_id();
         let inserted = self.register_connection(&conn).await;
 
+        // Even when `register_connection` deduplicated this against a stale
+        // equal entry: a successful redial is a new session, and the remote
+        // may have restarted (see `add_connection`).
+        self.handler.on_peer_connect(peer_id).await;
+
         #[cfg(feature = "metrics")]
         if inserted {
             crate::metrics::connection_opened();
@@ -621,8 +703,8 @@ where
     /// * Returns [`Conn::DisconnectionError`] if disconnect fails or it occurs ungracefully.
     pub async fn disconnect_all(&self) -> Result<(), Conn::DisconnectionError> {
         // Drain connections and muxes in one `connections` critical
-        // section (outer before inner), then cancel off the lock. This is
-        // the bulk equivalent of `teardown_peer` for every peer at once.
+        // section (outer before inner), then clean up off the lock as
+        // `teardown_peer` does, in bulk.
         let (all_conns, removed_muxes): (Vec<Authenticated<Conn, Async>>, Vec<Arc<Multiplexer>>) = {
             let mut guard = self.connections.lock().await;
             let (conns, muxes) = {
@@ -641,8 +723,19 @@ where
             (conns, muxes)
         };
 
+        let peers_torn_down: Set<PeerId> = all_conns.iter().map(Authenticated::peer_id).collect();
+
         Self::cancel_detached_muxes(removed_muxes).await;
-        // Send counters survive on purpose; see `teardown_peer`.
+        // Send counters survive on purpose; see `PeerCounter`.
+
+        // Proactive teardown is still a disconnect; see `teardown_peer`. Skip
+        // a peer that reconnected while we were draining.
+        for peer_id in peers_torn_down {
+            let reconnected = self.connections.lock().await.contains_key(&peer_id);
+            if !reconnected {
+                self.handler.on_peer_disconnect(peer_id).await;
+            }
+        }
 
         #[cfg(feature = "metrics")]
         for _ in &all_conns {
@@ -721,7 +814,7 @@ where
     pub async fn add_connection(
         &self,
         conn: Authenticated<Conn, Async>,
-    ) -> Result<bool, AddConnectionError<Auth::ConnectionDisallowed>> {
+    ) -> Result<bool, AddConnectionError<ConnectionDisallowed<Async, E>>> {
         let peer_id = conn.peer_id();
         tracing::info!(peer = %peer_id, "adding connection from peer");
 
@@ -734,6 +827,10 @@ where
         if !self.register_connection(&conn).await {
             return Ok(false);
         }
+
+        // Before the manager handoff, so no message on `conn` is dispatched
+        // against state from the peer's previous session.
+        self.handler.on_peer_connect(peer_id).await;
 
         #[cfg(feature = "metrics")]
         crate::metrics::connection_opened();
@@ -925,10 +1022,12 @@ where
     /// Finish per-peer teardown after the peer's last connection is gone
     /// and its muxes have been detached under the connections and mux-map locks.
     ///
-    /// Shared post-lock cleanup for [`disconnect`](Self::disconnect) and
-    /// [`disconnect_from_peer`](Self::disconnect_from_peer) so they clean
-    /// up the same state in the same order. Emits `conn_count`
-    /// `connection_closed` metrics.
+    /// Shared post-lock cleanup for [`disconnect`](Self::disconnect),
+    /// [`disconnect_from_peer`](Self::disconnect_from_peer), and
+    /// [`remove_connection`](Self::remove_connection); fires
+    /// [`Handler::on_peer_disconnect`](crate::handler::Handler::on_peer_disconnect)
+    /// and emits `conn_count` `connection_closed` metrics.
+    /// [`disconnect_all`](Self::disconnect_all) does the same in bulk.
     async fn teardown_peer(
         &self,
         peer_id: &PeerId,
@@ -936,19 +1035,26 @@ where
         conn_count: usize,
     ) {
         Self::cancel_detached_muxes(muxes).await;
-        {
+        let gone = {
             // It's possible that a new connection to the same peer was added
             // just before the caller called us, in that case we do nothing
             let connections = self.connections.lock().await;
-            if !connections.contains_key(peer_id) {
+            let gone = !connections.contains_key(peer_id);
+            if gone {
                 peers::remove_peer_from_subscriptions(&self.subscriptions, *peer_id).await;
                 self.outgoing_subscriptions.lock().await.remove(peer_id);
             }
-        }
+            gone
+        };
 
-        // The send counter is deliberately not cleared: receivers keep a
-        // never-reset high-water mark, so a restarted sequence would be
-        // dropped as stale.
+        // The send counter is deliberately not cleared; see `PeerCounter`.
+
+        // Every disconnect path ends here, so this is where handlers hear of
+        // it. Skip a peer that reconnected meanwhile, and call after the lock,
+        // since a handler may call back in.
+        if gone {
+            self.handler.on_peer_disconnect(*peer_id).await;
+        }
 
         #[cfg(feature = "metrics")]
         for _ in 0..conn_count {
@@ -988,6 +1094,17 @@ where
 
     /// Get a blob from local storage by its digest.
     ///
+    /// If the tree is in the cache and has a record with this blob digest,
+    /// only that record is loaded. Otherwise, or if storage returns a
+    /// different payload for that record's head, the stored loose commits
+    /// are loaded with their blobs and searched, and then the fragments if no
+    /// commit matches. That search also finds records that minimization
+    /// removed. It does not load the tree into the cache.
+    ///
+    /// To look up many blobs of one tree, first load the tree into the
+    /// cache, e.g., with [`get_commits`](Self::get_commits), so that each
+    /// lookup loads one record.
+    ///
     /// # Returns
     ///
     /// * `Ok(Some(blob))` if the blob was found locally.
@@ -995,14 +1112,22 @@ where
     ///
     /// # Errors
     ///
-    /// * Returns `Store::Error` if the storage backend encounters an error.
+    /// * Returns `E::StorageError` if the storage backend encounters an error.
     pub async fn get_blob(
         &self,
         id: SedimentreeId,
         digest: Digest<Blob>,
-    ) -> Result<Option<Blob>, Store::Error> {
+    ) -> Result<Option<Blob>, E::StorageError> {
         tracing::debug!(?id, ?digest, "Looking for blob");
-        ingest::get_blob(&self.storage, id, digest).await
+        let fetcher = self.storage.local_fetcher(id);
+        if let Some(record) =
+            ingest::lookup_resident_record(&self.minimized_tree_store, &fetcher, digest).await
+            && let Some(blob) = ingest::load_record_blob(&fetcher, record, digest).await?
+        {
+            return Ok(Some(blob));
+        }
+        // Otherwise search every stored record.
+        ingest::get_blob(&fetcher, digest).await
     }
 
     /// Read locally first, then sync and subscribe on every current and future
@@ -1013,21 +1138,22 @@ where
     /// network synchronization requires the listener. Missing data or peers do
     /// not end observation. `StorageChecked` marks a checked local view, not global
     /// synchronization. Cached contents may be partial or stale, so they do not
-    /// skip peer work. Empty successful rounds emit ordered `PeerSynced` markers.
+    /// skip peer work. Empty successful rounds also mark their peer as `Synced`.
     ///
+    /// Opening schedules the local scan. Once it succeeds, peer rounds run even
+    /// if the caller never polls the stream. Slow readers can miss intermediate
+    /// peer states but not the ordering of accepted data before sync progress.
     /// The stream keeps the node alive. There is no concurrency cap or loading/
     /// peer deadline. Closing or dropping it cancels observation and scoped sync
     /// attempts, not admitted writes or established node-owned subscriptions.
     /// Shutdown or loss of mutation ownership terminates the stream.
     #[must_use]
-    pub fn load_and_watch(self: &Arc<Self>, id: SedimentreeId) -> crate::stored::StoredUpdates
+    pub fn load_and_watch(self: &Arc<Self>, id: SedimentreeId) -> WatchStream
     where
-        Async: NodeTasks<'a, Store, Conn, Hdl::Message, Hdl, Auth, Sign, Metric, SHARDS>,
-        Timer: Send + Sync + 'a,
-        Sp: Send + Sync + 'static,
+        Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
         'a: 'static,
     {
-        Async::start_stored(self.clone(), id, CallTimeout::Uncapped, true)
+        Async::start_watch(self.clone(), id)
     }
 
     /// Get all blobs associated with a given sedimentree ID from local storage.
@@ -1039,15 +1165,15 @@ where
     ///
     /// # Errors
     ///
-    /// * Returns `Store::Error` if the storage backend encounters an error.
+    /// * Returns `E::StorageError` if the storage backend encounters an error.
     pub async fn get_blobs(
         &self,
         id: SedimentreeId,
-    ) -> Result<Option<NonEmpty<Blob>>, Store::Error> {
+    ) -> Result<Option<NonEmpty<Blob>>, E::StorageError> {
         tracing::debug!(tree = ?id, "getting local blobs for sedimentree");
 
         // Read blobs straight from durable storage. Storage is the source of
-        // truth, so we do not gate on in-RAM cache residency (an evicted tree
+        // truth, so we do not gate on minimized tree store residency (an evicted tree
         // must still return its blobs). `None` ⇔ storage holds nothing.
         let local_access = self.storage.local_fetcher(id);
         let mut results = Vec::new();
@@ -1071,54 +1197,41 @@ where
     /// # Returns
     ///
     /// * `Ok(Some(blobs))` if blobs were found locally or fetched from peers.
-    /// * `Ok(None)` if the Sedimentree with the given ID does not exist.
+    /// * `Ok(None)` if no current candidate supplied usable data after a local miss.
     ///
     /// # Errors
     ///
-    /// * Returns `IoError` if a storage or network error occurs.
+    /// Returns a load error on deadline, node closure, or local processing failure.
     ///
-    /// Collect the same local-first loader used by `load_and_watch`, without
-    /// establishing subscriptions. Requires an Arc receiver to own its scoped
-    /// coordinator. Candidate misses return None; loading errors use `IoError::Load`.
+    /// Query current peers concurrently only after a stable local miss. A peer
+    /// must supply accepted data to trigger a reread. No subscriptions are made.
     pub async fn fetch_blobs(
         self: &Arc<Self>,
         id: SedimentreeId,
         timeout: CallTimeout,
-    ) -> Result<Option<NonEmpty<Blob>>, IoError<Async, Store, Conn, Hdl::Message>>
+    ) -> Result<Option<NonEmpty<Blob>>, IoError<Async, E::Storage, Conn, Hdl::Message>>
     where
-        Async: NodeTasks<'a, Store, Conn, Hdl::Message, Hdl, Auth, Sign, Metric, SHARDS>,
-        Timer: Send + Sync + 'a,
-        Sp: Send + Sync + 'static,
+        Async: NodeTasks<'a, E, Conn, Hdl::Message, Hdl, Metric>,
         'a: 'static,
     {
-        use crate::stored::{LoadError, StoredEvent, StoredItem};
-        let mut updates = Async::start_stored(self.clone(), id, timeout, false);
-        let mut blobs = Map::new();
-        while let Some(event) = updates.next().await {
-            match event {
-                Ok(StoredEvent::Item(StoredItem::Commit(item))) => {
-                    blobs.insert(
-                        (0_u8, Digest::hash(item.payload()).into_bytes()),
-                        item.blob().clone(),
-                    );
-                }
-                Ok(StoredEvent::Item(StoredItem::Fragment(item))) => {
-                    blobs.insert(
-                        (1_u8, Digest::hash(item.payload()).into_bytes()),
-                        item.blob().clone(),
-                    );
-                }
-                Ok(StoredEvent::RescanRequired) => blobs.clear(),
-                Ok(StoredEvent::StorageChecked | StoredEvent::PeerSynced { .. }) => {
-                    if updates.initial_load_complete() {
-                        return Ok(NonEmpty::from_vec(blobs.into_values().collect()));
-                    }
-                }
-                Err(LoadError::Unavailable) => return Ok(None),
-                Err(error) => return Err(IoError::Load(error)),
+        use crate::watch::LoadError;
+        let work = Async::finite_fetch(self, id);
+        let fetch = async {
+            if let Some(duration) = timeout.resolve(self.default_roundtrip_timeout) {
+                self.timer
+                    .timeout(duration, work)
+                    .await
+                    .map_err(|_| LoadError::TimedOut)?
+            } else {
+                work.await
             }
+        };
+        let closed = self.storage.state.wait_closed();
+        futures::pin_mut!(closed, fetch);
+        match select(closed, fetch).await {
+            Either::Left(_) => Err(IoError::Load(LoadError::Closed)),
+            Either::Right((result, _)) => result.map_err(IoError::Load),
         }
-        Err(IoError::Load(LoadError::Closed))
     }
 
     /// Remove a sedimentree locally and delete all associated data from storage.
@@ -1129,7 +1242,7 @@ where
     pub async fn remove_sedimentree(
         &self,
         id: SedimentreeId,
-    ) -> Result<(), IoError<Async, Store, Conn, Hdl::Message>> {
+    ) -> Result<(), IoError<Async, E::Storage, Conn, Hdl::Message>> {
         // Delete independently of residency. Invalidation and registration
         // removal belong to the owned mutation, not its cancellable waiter.
         self.storage
@@ -1175,7 +1288,7 @@ where
         blob: Blob,
     ) -> Result<
         Option<FragmentRequested>,
-        WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>,
+        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
     > {
         let putter = self.storage.local_putter(id);
 
@@ -1235,7 +1348,7 @@ where
         blob: Blob,
     ) -> Result<
         Option<FragmentRequested>,
-        WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>,
+        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
     > {
         let self_id = self.peer_id();
         let putter = self.storage.local_putter(id);
@@ -1292,7 +1405,7 @@ where
         boundary: BTreeSet<CommitId>,
         checkpoints: &[CommitId],
         blob: Blob,
-    ) -> Result<(), WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>> {
+    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
         let verified_blob = VerifiedBlobMeta::new(blob);
         let putter = self.storage.local_putter(id);
 
@@ -1338,7 +1451,7 @@ where
         boundary: BTreeSet<CommitId>,
         checkpoints: &[CommitId],
         blob: Blob,
-    ) -> Result<(), WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>> {
+    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
         let verified_blob = VerifiedBlobMeta::new(blob);
 
         let self_id = self.peer_id();
@@ -1379,9 +1492,8 @@ where
     ///
     /// Frames are built here (so per-peer send counters are stamped in
     /// order) and sent on a spawned task so a slow subscriber cannot stall
-    /// the caller. Best effort: a failed send is logged and the transport is
-    /// left for the read loop's canonical teardown, so the `on_peer_disconnect`
-    /// hook still fires.
+    /// the caller. Best effort: a failed send is logged and the connection is
+    /// left in place; the read loop tears it down when the transport closes.
     pub(crate) async fn push_to_subscribers(
         &self,
         id: SedimentreeId,
@@ -1444,7 +1556,7 @@ where
         &self,
         id: SedimentreeId,
         commits: Vec<(CommitId, BTreeSet<CommitId>, Blob)>,
-    ) -> Result<(), WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>> {
+    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
         // Validate the entire batch before signing or touching storage.
         let commits = commits
             .into_iter()
@@ -1481,7 +1593,7 @@ where
         &self,
         id: SedimentreeId,
         fragments: Vec<FragmentBatchItem>,
-    ) -> Result<(), WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>> {
+    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
         // Normalize and validate every fragment before signing or touching storage.
         let fragments = fragments
             .into_iter()
@@ -1505,7 +1617,7 @@ where
     ///
     /// The persistence half of [`add_built_batch`](Self::add_built_batch):
     /// it signs each payload, flushes to storage in a single `save_batch`
-    /// call, applies the in-memory updates under one shard lock, and
+    /// call, merges the updates into the minimized tree store, and
     /// minimizes once. It never contacts peers, so it returns the instant
     /// the write is durable — a wedged peer cannot stall it. Pair with
     /// [`sync_with_all_peers`](Self::sync_with_all_peers) (or let the host
@@ -1532,7 +1644,7 @@ where
         id: SedimentreeId,
         commits: Vec<(LooseCommit, Blob)>,
         fragments: Vec<(Fragment, Blob)>,
-    ) -> Result<(), WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>> {
+    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
         if commits.is_empty() && fragments.is_empty() {
             return Ok(());
         }
@@ -1594,10 +1706,15 @@ where
         from: &PeerId,
         id: SedimentreeId,
         diff: SyncDiff,
-    ) -> Result<(), IoError<Async, Store, Conn, Hdl::Message>> {
-        let ingested =
-            ingest::recv_batch_sync_response(&self.sedimentrees, &self.storage, from, id, diff)
-                .await?;
+    ) -> Result<(), IoError<Async, E::Storage, Conn, Hdl::Message>> {
+        let ingested = ingest::recv_batch_sync_response(
+            &self.minimized_tree_store,
+            &self.storage,
+            from,
+            id,
+            diff,
+        )
+        .await?;
         self.minimize_tree(id).await;
         self.push_to_subscribers(id, from, &ingested).await;
         Ok(())
@@ -1625,7 +1742,7 @@ where
         id: SedimentreeId,
         sedimentree: Sedimentree,
         blobs: Vec<Blob>,
-    ) -> Result<(), WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>> {
+    ) -> Result<(), WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>> {
         use sedimentree_core::collections::Map;
 
         let putter = self.storage.local_putter(id);
@@ -1696,7 +1813,7 @@ where
         timeout: CallTimeout,
     ) -> Result<
         PerPeerSync<Conn, Async, <Conn as Connection<Async, Hdl::Message>>::SendError>,
-        WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>,
+        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
     > {
         self.store_sedimentree(id, sedimentree, blobs).await?;
         let per_peer = self
@@ -1757,7 +1874,7 @@ where
         timeout: CallTimeout,
     ) -> Result<
         PerPeerSync<Conn, Async, <Conn as Connection<Async, Hdl::Message>>::SendError>,
-        WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>,
+        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
     > {
         if commits.is_empty() && fragments.is_empty() {
             return Ok(PerPeerSync::default());
@@ -1808,7 +1925,7 @@ where
         timeout: CallTimeout,
     ) -> Result<
         PerPeerSync<Conn, Async, <Conn as Connection<Async, Hdl::Message>>::SendError>,
-        WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>,
+        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
     > {
         if commits.is_empty() {
             return Ok(PerPeerSync::default());
@@ -1857,7 +1974,7 @@ where
         timeout: CallTimeout,
     ) -> Result<
         PerPeerSync<Conn, Async, <Conn as Connection<Async, Hdl::Message>>::SendError>,
-        WriteError<Async, Store, Conn, Hdl::Message, Auth::PutDisallowed>,
+        WriteError<Async, E::Storage, Conn, Hdl::Message, E::PutDisallowed>,
     > {
         if fragments.is_empty() {
             return Ok(PerPeerSync::default());
@@ -2015,7 +2132,7 @@ where
                 CallError<<Conn as Connection<Async, Hdl::Message>>::SendError>,
             )>,
         ),
-        IoError<Async, Store, Conn, Hdl::Message>,
+        IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         Ok(self.sync_peer(to_ask, id, subscribe, timeout).await?.0)
     }
@@ -2034,7 +2151,7 @@ where
             per_peer_sync::PeerSyncEntry<Conn, Async, Conn::SendError>,
             bool,
         ),
-        IoError<Async, Store, Conn, Hdl::Message>,
+        IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         let timeout = timeout.resolve(self.default_roundtrip_timeout);
 
@@ -2067,8 +2184,9 @@ where
                 .await?
             {
                 Err(error) => conn_errs.push((conn, error)),
-                Ok(None) => {}
-                Ok(Some(stored_content)) => {
+                Ok(RoundOutcome::NotFound | RoundOutcome::Unavailable | RoundOutcome::Excluded) => {
+                }
+                Ok(RoundOutcome::Synced(stored_content)) => {
                     supplied = stored_content;
                     had_success = true;
                     break;
@@ -2133,7 +2251,7 @@ where
         timeout: CallTimeout,
     ) -> Result<
         PerPeerSync<Conn, Async, <Conn as Connection<Async, Hdl::Message>>::SendError>,
-        IoError<Async, Store, Conn, Hdl::Message>,
+        IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         // Resolve caller policy to the low-level deadline (`None` = uncapped).
         let timeout = timeout.resolve(self.default_roundtrip_timeout);
@@ -2149,7 +2267,7 @@ where
         };
         tracing::debug!(count = peers.len(), "found peer(s)");
 
-        // Hydrate the tree once (from the LRU cache or storage) and share it
+        // Hydrate the tree once (from the tree store or storage) and share it
         // across all per-peer tasks, rather than re-reading it per peer. A
         // nonexistent tree syncs as empty.
         let shared_tree = self.get_or_hydrate(id).await?.unwrap_or_default();
@@ -2175,8 +2293,12 @@ where
                             .await?
                         {
                             Err(error) => conn_errs.push((conn.clone(), error)),
-                            Ok(None) => {}
-                            Ok(Some(_)) => {
+                            Ok(
+                                RoundOutcome::NotFound
+                                | RoundOutcome::Unavailable
+                                | RoundOutcome::Excluded,
+                            ) => {}
+                            Ok(RoundOutcome::Synced(_)) => {
                                 had_success = true;
                                 break;
                             }
@@ -2190,7 +2312,7 @@ where
                             SyncStats,
                             Vec<(Authenticated<Conn, Async>, _)>,
                         ),
-                        IoError<Async, Store, Conn, Hdl::Message>,
+                        IoError<Async, E::Storage, Conn, Hdl::Message>,
                     >((*peer_id, had_success, stats, conn_errs))
                 }
             })
@@ -2217,7 +2339,7 @@ where
         conn: Authenticated<Conn, Async>,
         mux: Arc<Multiplexer>,
         id: SedimentreeId,
-    ) -> Result<Option<(PeerId, bool)>, crate::stored::LoadError> {
+    ) -> Result<RoundOutcome, crate::watch::LoadError> {
         #[cfg(feature = "metrics")]
         let started = std::time::Instant::now();
         let mut stats = SyncStats::new();
@@ -2229,7 +2351,7 @@ where
         .await;
         #[cfg(feature = "metrics")]
         if let Ok(round) = &result {
-            if matches!(round, Ok(Some(_))) {
+            if matches!(round, Ok(RoundOutcome::Synced(_))) {
                 crate::metrics::sync_duration(started.elapsed().as_secs_f64());
             }
             crate::metrics::sync_data_exchanged(
@@ -2243,12 +2365,14 @@ where
             }
         }
         match result {
-            Ok(Ok(Some(supplied))) => Ok(Some((conn.peer_id(), supplied))),
-            Ok(Ok(None) | Err(_))
-            | Err(IoError::ConnCall(_) | IoError::ConnSend(_) | IoError::ConnRecv(_)) => Ok(None),
-            Err(IoError::StorageInterrupted) => Err(crate::stored::LoadError::Closed),
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(_))
+            | Err(IoError::ConnCall(_) | IoError::ConnSend(_) | IoError::ConnRecv(_)) => {
+                Ok(RoundOutcome::Unavailable)
+            }
+            Err(IoError::StorageInterrupted) => Err(crate::watch::LoadError::Closed),
             Err(error @ (IoError::Storage(_) | IoError::BlobMismatch(_) | IoError::Load(_))) => {
-                Err(crate::stored::LoadError::Operation(error.to_string()))
+                Err(crate::watch::LoadError::Operation(error.to_string()))
             }
         }
     }
@@ -2266,8 +2390,8 @@ where
         timeout: Option<Duration>,
         stats: &mut SyncStats,
     ) -> Result<
-        Result<Option<bool>, CallError<Conn::SendError>>,
-        IoError<Async, Store, Conn, Hdl::Message>,
+        Result<RoundOutcome, CallError<Conn::SendError>>,
+        IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         let Some(mux) = self.mux_for_connection(conn).await else {
             tracing::debug!(peer = %conn.peer_id(), "multiplexer gone during sync; skipping connection");
@@ -2294,8 +2418,8 @@ where
         timeout: Option<Duration>,
         stats: &mut SyncStats,
     ) -> Result<
-        Result<Option<bool>, CallError<Conn::SendError>>,
-        IoError<Async, Store, Conn, Hdl::Message>,
+        Result<RoundOutcome, CallError<Conn::SendError>>,
+        IoError<Async, E::Storage, Conn, Hdl::Message>,
     > {
         let peer = conn.peer_id();
         // A sync request discloses the document ID and local inventory even
@@ -2303,7 +2427,7 @@ where
         // connections and forwarded subscriptions, before constructing it.
         if let Err(error) = self.storage.policy().authorize_fetch(peer, id).await {
             tracing::debug!(%peer, tree = ?id, %error, "policy rejected outgoing sync");
-            return Ok(Ok(None));
+            return Ok(Ok(RoundOutcome::Excluded));
         }
         let seed = FingerprintSeed::random();
         let resolver = tree.fingerprint_resolver(&seed);
@@ -2324,7 +2448,8 @@ where
             Err(error) => return Ok(Err(error)),
         };
         self.handler
-            .notify_remote_heads(id, peer, response.responder_heads.clone());
+            .notify_remote_heads(id, peer, response.responder_heads.clone())
+            .await;
         stats.remote_heads = response.responder_heads;
         let SyncDiff {
             missing_commits,
@@ -2334,11 +2459,11 @@ where
             SyncResult::Ok(diff) => diff,
             SyncResult::NotFound => {
                 tracing::debug!(peer = %peer, tree = ?id, "peer reports sedimentree not found");
-                return Ok(Ok(None));
+                return Ok(Ok(RoundOutcome::NotFound));
             }
             SyncResult::Unauthorized => {
                 tracing::debug!(peer = %peer, tree = ?id, "peer reports we are unauthorized for sedimentree");
-                return Ok(Ok(None));
+                return Ok(Ok(RoundOutcome::Unavailable));
             }
         };
         let commits_to_receive = missing_commits.len();
@@ -2346,7 +2471,7 @@ where
         // The shared ingester verifies and groups accepted items by author;
         // return-direction requests belong to this captured resolver instead.
         let ingested = ingest::recv_batch_sync_response(
-            &self.sedimentrees,
+            &self.minimized_tree_store,
             &self.storage,
             &peer,
             id,
@@ -2391,7 +2516,7 @@ where
             self.track_outgoing_subscription(peer, id).await;
             self.add_subscription(peer, id).await;
         }
-        Ok(Ok(Some(ingested.stored_content)))
+        Ok(Ok(RoundOutcome::Synced(ingested.stored_content)))
     }
 
     /// Sync all known [`Sedimentree`]s with all connected peers.
@@ -2405,11 +2530,14 @@ where
             Authenticated<Conn, Async>,
             CallError<<Conn as Connection<Async, Hdl::Message>>::SendError>,
         )>,
-        Vec<(SedimentreeId, IoError<Async, Store, Conn, Hdl::Message>)>,
+        Vec<(
+            SedimentreeId,
+            IoError<Async, E::Storage, Conn, Hdl::Message>,
+        )>,
     ) {
         tracing::info!("Requesting batch sync for all sedimentrees from all peers");
         // Enumerate from storage (complete across evictions); per-tree sync
-        // hydrates through the bounded LRU cache.
+        // hydrates through the minimized tree store.
         let tree_ids = self.sedimentree_ids().await;
 
         let mut sync_futures: FuturesUnordered<_> = tree_ids
@@ -2460,9 +2588,9 @@ where
 
     /// Get all known sedimentree IDs.
     ///
-    /// Enumerates from durable storage (not just the in-RAM cache), so the
-    /// list stays complete even after cold trees are evicted from memory.
-    /// On a storage error, logs and falls back to the resident set.
+    /// Enumerates from durable storage, the source of truth, so the list is
+    /// complete whatever the minimized tree store holds. On a storage error,
+    /// logs and returns an empty list.
     pub async fn sedimentree_ids(&self) -> Vec<SedimentreeId> {
         match self
             .storage
@@ -2472,24 +2600,15 @@ where
         {
             Ok(ids) => ids.into_iter().collect(),
             Err(e) => {
-                tracing::warn!(error = %e, "sedimentree_ids: storage enumeration failed; falling back to resident set");
-                self.sedimentrees.into_keys().await
+                tracing::warn!(error = %e, "sedimentree_ids: storage enumeration failed");
+                Vec::new()
             }
         }
     }
 
-    /// Number of sedimentrees currently resident in the in-memory LRU cache.
-    ///
-    /// This is the cache occupancy (bounded by the resident cap), *not* the
-    /// total number of trees in durable storage — compare the two to gauge
-    /// eviction pressure.
-    pub async fn resident_sedimentree_count(&self) -> usize {
-        self.sedimentrees.len().await
-    }
-
     /// Get all commits for a given sedimentree ID.
     ///
-    /// Hydrates from storage on an in-RAM cache miss, so an evicted tree
+    /// Hydrates from storage on a minimized tree store miss, so an evicted tree
     /// returns its real commits. Returns `None` when the tree does not exist
     /// in storage. On a storage error, logs and returns `None`.
     pub async fn get_commits(&self, id: SedimentreeId) -> Option<Vec<LooseCommit>> {
@@ -2499,7 +2618,7 @@ where
 
     /// Get all fragments for a given sedimentree ID.
     ///
-    /// Hydrates from storage on an in-RAM cache miss. Returns `None` when the
+    /// Hydrates from storage on a minimized tree store miss. Returns `None` when the
     /// tree does not exist in storage (see [`get_commits`]).
     ///
     /// [`get_commits`]: Self::get_commits
@@ -2530,20 +2649,26 @@ where
     ///
     /// # Errors
     ///
-    /// Returns `Store::Error` if the tree is not resident and loading it from
+    /// Returns `E::StorageError` if the tree is not resident and loading it from
     /// storage fails.
     pub async fn get_heads(
         &self,
         id: SedimentreeId,
-    ) -> Result<Option<Vec<CommitId>>, Store::Error> {
-        ingest::heads_or_hydrate(&self.sedimentrees, &self.storage, &self.depth_metric, id).await
+    ) -> Result<Option<Vec<CommitId>>, E::StorageError> {
+        ingest::heads_or_hydrate(
+            &self.minimized_tree_store,
+            &self.storage,
+            &self.depth_metric,
+            id,
+        )
+        .await
     }
 
     /// Get the current heads for every known sedimentree.
     ///
     /// Enumerates from durable storage so the result is complete even after
-    /// cold trees have been evicted from the in-RAM cache. Each tree is
-    /// hydrated on demand through the bounded LRU cache, so memory stays
+    /// cold trees have been evicted from the minimized tree store. Each tree
+    /// is hydrated on demand through the store, so a bounded store stays
     /// bounded across the sweep (an uncommon, potentially slow operation at
     /// large document counts).
     ///
@@ -2606,10 +2731,10 @@ where
 
     async fn insert_sedimentree_locally(
         &self,
-        putter: &Putter<Async, Store>,
+        putter: &Putter<Async, E::Storage>,
         verified_commits: Vec<VerifiedMeta<LooseCommit>>,
         verified_fragments: Vec<VerifiedMeta<Fragment>>,
-    ) -> Result<(), crate::storage::mutation::MutationError<Store::Error>> {
+    ) -> Result<(), MutationError<E::StorageError>> {
         let id = putter.sedimentree_id();
         tracing::debug!(tree = ?id, "adding sedimentree");
 
@@ -2644,7 +2769,7 @@ where
         id: SedimentreeId,
         resolver: &FingerprintResolver,
         requesting: &RequestedData,
-    ) -> Result<SendCount, SendRequestedDataError<Async, Store, Conn, Hdl::Message>> {
+    ) -> Result<SendCount, SendRequestedDataError<Async, E::Storage, Conn, Hdl::Message>> {
         if requesting.is_empty() {
             return Ok(SendCount::default());
         }
@@ -2842,10 +2967,10 @@ where
     /// Returns a storage error if persistence fails.
     async fn insert_commit_locally(
         &self,
-        putter: &Putter<Async, Store>,
+        putter: &Putter<Async, E::Storage>,
         verified_meta: VerifiedMeta<LooseCommit>,
-    ) -> Result<bool, crate::storage::mutation::MutationError<Store::Error>> {
-        ingest::insert_commit_locally(&self.sedimentrees, putter, verified_meta).await
+    ) -> Result<bool, MutationError<E::StorageError>> {
+        ingest::insert_commit_locally(&self.minimized_tree_store, putter, verified_meta).await
     }
 
     /// Insert a fragment locally, persisting to storage before updating in-memory state.
@@ -2857,31 +2982,36 @@ where
     /// Returns a storage error if persistence fails.
     async fn insert_fragment_locally(
         &self,
-        putter: &Putter<Async, Store>,
+        putter: &Putter<Async, E::Storage>,
         verified_meta: VerifiedMeta<Fragment>,
-    ) -> Result<bool, crate::storage::mutation::MutationError<Store::Error>> {
-        ingest::insert_fragment_locally(&self.sedimentrees, putter, verified_meta).await
+    ) -> Result<bool, MutationError<E::StorageError>> {
+        ingest::insert_fragment_locally(&self.minimized_tree_store, putter, verified_meta).await
     }
 
-    /// Re-minimize a sedimentree in the in-memory cache.
+    /// Re-minimize a sedimentree in the minimized tree store.
     ///
     /// Prunes dominated fragments and loose commits covered by fragments,
     /// keeping only the minimal covering. Storage retains the full history.
     async fn minimize_tree(&self, id: SedimentreeId) {
-        ingest::minimize_tree(&self.sedimentrees, &self.depth_metric, id).await;
+        ingest::minimize_tree(&self.minimized_tree_store, &self.depth_metric, id).await;
     }
 
-    /// Get a sedimentree from the in-memory LRU cache, hydrating it from
+    /// Get a sedimentree from the minimized tree store, hydrating it from
     /// durable storage on a miss. The returned tree is already minimized for
     /// wire use (fingerprint summaries / resolvers). Returns `None` if the
     /// tree does not exist. See [`ingest::get_or_hydrate`].
     async fn get_or_hydrate(
         &self,
         id: SedimentreeId,
-    ) -> Result<Option<Sedimentree>, IoError<Async, Store, Conn, Hdl::Message>> {
-        ingest::get_or_hydrate(&self.sedimentrees, &self.storage, &self.depth_metric, id)
-            .await
-            .map_err(IoError::Storage)
+    ) -> Result<Option<Sedimentree>, IoError<Async, E::Storage, Conn, Hdl::Message>> {
+        ingest::get_or_hydrate(
+            &self.minimized_tree_store,
+            &self.storage,
+            &self.depth_metric,
+            id,
+        )
+        .await
+        .map_err(IoError::Storage)
     }
 }
 
@@ -2889,27 +3019,21 @@ where
 // `impl` block because both `Spawn` `'static` futures (`Async::dispatch_task`
 // for inbound handlers, `Async::doc_sync_task` for per-document cold-start
 // fan-out) and so require bounds the rest of the sync surface does not:
-// `'a: 'static`, `Timer: Send + Sync`, `Sp: Send + Sync + 'static`, and
-// `NodeTasks`. Every real deployment uses a `'static` `Subduction`, so this
-// is not a practical restriction.
+// `'a: 'static` and `NodeTasks`. Every real deployment uses a `'static`
+// `Subduction`, so this is not a practical restriction.
 impl<
-    Async: SubductionFutureForm<'static, Store, Conn, Hdl::Message, Auth, Sign, Metric, SHARDS>
-        + NodeTasks<'static, Store, Conn, Hdl::Message, Hdl, Auth, Sign, Metric, SHARDS>
+    Async: SubductionFutureForm<'static, Conn, Hdl::Message>
+        + NodeTasks<'static, E, Conn, Hdl::Message, Hdl, Metric>
         + 'static,
-    Store: Storage<Async>,
+    E: Effects<Async>,
     Conn: Connection<Async, Hdl::Message> + PartialEq + 'static,
-    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier,
-    Auth: ConnectionPolicy<Async> + StoragePolicy<Async>,
-    Sign: Signer<Async>,
-    Timer: Timeout<Async> + Clone + Send + Sync + 'static,
-    Sp: Spawn<Async> + Clone + Send + Sync + 'static,
+    Hdl: Handler<Async, Conn> + RemoteHeadsNotifier<Async>,
     Metric: DepthMetric,
-    const SHARDS: usize,
-> Subduction<'static, Async, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>
+> Subduction<'static, Async, E, Conn, Hdl, Metric>
 where
     Hdl::Message: From<SyncMessage>,
-    Hdl::HandlerError: Into<ListenError<Async, Store, Conn, Hdl::Message>>,
-    ManagedConnection<Conn, Async, Timer>: ManagedCall<
+    Hdl::HandlerError: Into<ListenError<Async, E::Storage, Conn, Hdl::Message>>,
+    ManagedConnection<Conn, Async, E::Timer>: ManagedCall<
             Async,
             Hdl::Message,
             SendError = <Conn as Connection<Async, Hdl::Message>>::SendError,
@@ -3022,12 +3146,17 @@ where
     /// hydrates a cold one. A storage error is treated as "held" so that a
     /// failing store degrades to the immediate-response path rather than
     /// stalling every request.
-    async fn holds_locally(&self, fetcher: &Fetcher<Async, Store>) -> bool {
-        self.sedimentrees
-            .with_entry(&fetcher.sedimentree_id(), |_| ())
-            .await
-            .is_some()
-            || !matches!(fetcher.contains_sedimentree_id().await, Ok(false))
+    async fn holds_locally(&self, fetcher: &Fetcher<Async, E::Storage>) -> bool {
+        // Bind first: a store entry must not outlive this statement, or it
+        // would be held across the storage await below.
+        let resident = matches!(
+            fetcher
+                .coordination()
+                .lookup(&self.minimized_tree_store)
+                .await,
+            Resident::Hit(_)
+        );
+        resident || !matches!(fetcher.contains_sedimentree_id().await, Ok(false))
     }
 
     /// Listen for incoming messages and dispatch them through the handler.
@@ -3053,7 +3182,7 @@ where
     #[tracing::instrument(name = "listen", level = "info", skip_all)]
     pub async fn listen(
         self: Arc<Self>,
-    ) -> Result<(), ListenError<Async, Store, Conn, Hdl::Message>> {
+    ) -> Result<(), ListenError<Async, E::Storage, Conn, Hdl::Message>> {
         tracing::info!("starting Subduction listener with spawned dispatch");
 
         let handler = &self.handler;
@@ -3087,9 +3216,7 @@ where
                                     "error dispatching message"
                                 );
 
-                                if self.remove_connection(&conn).await == Some(true) {
-                                    handler.on_peer_disconnect(peer_id).await;
-                                }
+                                self.remove_connection(&conn).await;
                                 tracing::debug!(peer = %peer_id, "removed failed connection");
                             }
                             DispatchOutcome::Completed { result: Ok(()), .. } => {
@@ -3143,9 +3270,7 @@ where
                     if let Ok((conn_id, conn)) = closed_result {
                         let peer_id = conn.peer_id();
                         tracing::warn!(conn = %conn_id, peer = %peer_id, "connection closed, removing");
-                        if self.remove_connection(&conn).await == Some(true) {
-                            handler.on_peer_disconnect(peer_id).await;
-                        }
+                        self.remove_connection(&conn).await;
                     } else {
                         // Must break: a permanently-ready arm above
                         // `msg_queue` would starve dispatch forever.
@@ -3269,14 +3394,17 @@ where
             Authenticated<Conn, Async>,
             CallError<<Conn as Connection<Async, Hdl::Message>>::SendError>,
         )>,
-        Vec<(SedimentreeId, IoError<Async, Store, Conn, Hdl::Message>)>,
+        Vec<(
+            SedimentreeId,
+            IoError<Async, E::Storage, Conn, Hdl::Message>,
+        )>,
     ) {
         tracing::info!(peer = %peer_id, "requesting batch sync for all sedimentrees with peer");
         // Enumerate from storage (complete across evictions), mirroring
-        // `full_sync_with_all_peers`. Using the resident (LRU) set here would
+        // `full_sync_with_all_peers`. Using the resident set here would
         // silently skip cold/evicted documents, contradicting "all known".
-        // Each per-document `sync_with_peer` hydrates through the LRU cache, so
-        // the resident set stays bounded even across a full sweep.
+        // Each per-document `sync_with_peer` hydrates through the tree store,
+        // so a bounded store stays bounded even across a full sweep.
         let tree_ids = self.sedimentree_ids().await;
 
         // Shared results channel. Each spawned per-document task reports its
@@ -3284,7 +3412,7 @@ where
         // output). Unbounded so the fan-out concurrency level is unbounded: one
         // in-flight task per document.
         let (tx, rx) =
-            async_channel::unbounded::<DocSyncResult<Async, Store, Conn, Hdl::Message>>();
+            async_channel::unbounded::<DocSyncResult<Async, E::Storage, Conn, Hdl::Message>>();
 
         let mut had_success = false;
         let mut stats = SyncStats::new();
@@ -3347,6 +3475,26 @@ where
     }
 }
 
+impl<
+    'a,
+    Async: SubductionFutureForm<'a, Conn, Hdl::Message>,
+    E: Effects<Async>,
+    Conn: Connection<Async, Hdl::Message> + PartialEq + Clone + 'static,
+    Hdl: Handler<Async, Conn>,
+    Metric: DepthMetric,
+> Subduction<'a, Async, E, Conn, Hdl, Metric>
+{
+    /// The node's minimized tree store.
+    ///
+    /// Read it for observability, such as a resident-count gauge. Writing to
+    /// it directly bypasses the node's coordination; see
+    /// [`MinimizedTreeStore`] for the contract.
+    #[must_use]
+    pub const fn minimized_tree_store(&self) -> &E::MinimizedTreeStore {
+        &self.minimized_tree_store
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test-only observability surface.
 //
@@ -3357,26 +3505,13 @@ where
 #[cfg(any(feature = "test_utils", test))]
 impl<
     'a,
-    Async: SubductionFutureForm<'a, Store, Conn, Hdl::Message, Auth, Sign, Metric, SHARDS>,
-    Store: Storage<Async>,
+    Async: SubductionFutureForm<'a, Conn, Hdl::Message>,
+    E: Effects<Async>,
     Conn: Connection<Async, Hdl::Message> + PartialEq + Clone + 'static,
     Hdl: Handler<Async, Conn>,
-    Auth: ConnectionPolicy<Async> + StoragePolicy<Async>,
-    Sign: Signer<Async>,
-    Timer: Timeout<Async> + Clone,
-    Sp: Spawn<Async> + Clone,
     Metric: DepthMetric,
-    const SHARDS: usize,
-> Subduction<'a, Async, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>
+> Subduction<'a, Async, E, Conn, Hdl, Metric>
 {
-    /// Returns a reference to the sedimentrees map.
-    #[must_use]
-    pub const fn sedimentrees(
-        &self,
-    ) -> &Arc<BoundedShardedMap<SedimentreeId, MinimizedSedimentree, SHARDS>> {
-        &self.sedimentrees
-    }
-
     /// Number of multiplexers currently registered for `peer_id`.
     ///
     /// One multiplexer is created per connection, so at a quiescent point
@@ -3452,17 +3587,12 @@ impl<
 
 impl<
     'a,
-    Async: SubductionFutureForm<'a, Store, Conn, Hdl::Message, Auth, Sign, Metric, SHARDS>,
-    Store: Storage<Async>,
+    Async: SubductionFutureForm<'a, Conn, Hdl::Message>,
+    E: Effects<Async>,
     Conn: Connection<Async, Hdl::Message> + PartialEq + 'a,
     Hdl: Handler<Async, Conn>,
-    Auth: ConnectionPolicy<Async> + StoragePolicy<Async>,
-    Sign: Signer<Async>,
-    Timer: Timeout<Async> + Clone,
-    Sp: Spawn<Async> + Clone,
     Metric: DepthMetric,
-    const SHARDS: usize,
-> Drop for Subduction<'a, Async, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>
+> Drop for Subduction<'a, Async, E, Conn, Hdl, Metric>
 {
     fn drop(&mut self) {
         self.storage.state.close();
@@ -3473,20 +3603,14 @@ impl<
 
 impl<
     'a,
-    Async: SubductionFutureForm<'a, Store, Conn, Hdl::Message, Auth, Sign, Metric, SHARDS>,
-    Store: Storage<Async>,
+    Async: SubductionFutureForm<'a, Conn, Hdl::Message>,
+    E: Effects<Async>,
     Conn: Connection<Async, Hdl::Message> + PartialEq + 'a,
     Hdl: Handler<Async, Conn>,
-    Auth: ConnectionPolicy<Async> + StoragePolicy<Async>,
-    Sign: Signer<Async>,
-    Timer: Timeout<Async> + Clone,
-    Sp: Spawn<Async> + Clone,
     Metric: DepthMetric,
-    const SHARDS: usize,
-> ConnectionPolicy<Async>
-    for Subduction<'a, Async, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>
+> ConnectionPolicy<Async> for Subduction<'a, Async, E, Conn, Hdl, Metric>
 {
-    type ConnectionDisallowed = Auth::ConnectionDisallowed;
+    type ConnectionDisallowed = ConnectionDisallowed<Async, E>;
 
     fn authorize_connect(
         &self,
@@ -3498,21 +3622,15 @@ impl<
 
 impl<
     'a,
-    Async: SubductionFutureForm<'a, Store, Conn, Hdl::Message, Auth, Sign, Metric, SHARDS>,
-    Store: Storage<Async>,
+    Async: SubductionFutureForm<'a, Conn, Hdl::Message>,
+    E: Effects<Async>,
     Conn: Connection<Async, Hdl::Message> + PartialEq + 'a,
     Hdl: Handler<Async, Conn>,
-    Auth: ConnectionPolicy<Async> + StoragePolicy<Async>,
-    Sign: Signer<Async>,
-    Timer: Timeout<Async> + Clone,
-    Sp: Spawn<Async> + Clone,
     Metric: DepthMetric,
-    const SHARDS: usize,
-> StoragePolicy<Async>
-    for Subduction<'a, Async, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>
+> StoragePolicy<Async> for Subduction<'a, Async, E, Conn, Hdl, Metric>
 {
-    type FetchDisallowed = Auth::FetchDisallowed;
-    type PutDisallowed = Auth::PutDisallowed;
+    type FetchDisallowed = E::FetchDisallowed;
+    type PutDisallowed = E::PutDisallowed;
 
     fn authorize_fetch(
         &self,
@@ -3555,13 +3673,8 @@ impl<
 /// handler type `Hdl` out of the main `Subduction` struct definition.
 pub trait SubductionFutureForm<
     'a,
-    Store: Storage<Self>,
     Conn: Connection<Self, WireMsg> + PartialEq + 'a,
-    WireMsg: Encode + Decode + Clone + Send + core::fmt::Debug + 'static,
-    Auth: ConnectionPolicy<Self> + StoragePolicy<Self>,
-    Sign: Signer<Self>,
-    Metric: DepthMetric,
-    const SHARDS: usize,
+    WireMsg: Encode + Decode + Clone + Send + Debug + 'static,
 >:
     FutureForm
     + RunManager<Authenticated<Conn, Self>, WireMsg>
@@ -3573,19 +3686,14 @@ pub trait SubductionFutureForm<
 
 impl<
     'a,
-    Store: Storage<Self>,
-    Conn: Connection<Self, WireMsg> + PartialEq + 'a,
-    WireMsg: Encode + Decode + Clone + Send + core::fmt::Debug + 'static,
-    Auth: ConnectionPolicy<Self> + StoragePolicy<Self>,
-    Sign: Signer<Self>,
-    Metric: DepthMetric,
-    const SHARDS: usize,
+    Conn: Connection<Async, WireMsg> + PartialEq + 'a,
+    WireMsg: Encode + Decode + Clone + Send + Debug + 'static,
     Async: FutureForm
         + RunManager<Authenticated<Conn, Async>, WireMsg>
         + peers::SendPushes<Conn, WireMsg>
         + upstream_fetch::AwaitFetch
         + Sized,
-> SubductionFutureForm<'a, Store, Conn, WireMsg, Auth, Sign, Metric, SHARDS> for Async
+> SubductionFutureForm<'a, Conn, WireMsg> for Async
 {
 }
 
@@ -3613,6 +3721,107 @@ pub type DocSyncResult<Async, Store, Conn, WireMsg> = (
 pub type DispatchOutcomeFor<Conn, Async, Hdl> =
     DispatchOutcome<Conn, Async, <Hdl as Handler<Async, Conn>>::HandlerError>;
 
+/// Construct a node's [`StoragePowerbox`] with the appropriate Local or
+/// Sendable future bounds.
+///
+/// Separate from [`NodeTasks`] so that building a powerbox asks only for
+/// the storage backend and policy, not a whole node's effects.
+pub trait StorageTasks<Store: Storage<Self>, Policy, Trees: MinimizedTreeStore<Self>>:
+    FutureForm + Sized
+{
+    /// Construct a fully initialized powerbox for a node and its handlers.
+    /// Every mutation uses this tree store and spawner from its first submission.
+    fn storage_powerbox<Sp: Spawn<Self> + Clone + Send + Sync + 'static>(
+        storage: Store,
+        policy: Arc<Policy>,
+        minimized_tree_store: Trees,
+        spawner: Sp,
+    ) -> StoragePowerbox<Store, Policy, Self>;
+}
+
+#[future_form(
+    Sendable where
+        Store: Storage<Sendable> + Send + Sync + 'static,
+        Store::Error: Send + 'static,
+        Trees: MinimizedTreeStore<Sendable> + Send + Sync + 'static,
+        Trees::Error: Send,
+        Trees::Generation: Send + Sync,
+    Local where
+        Store: Storage<Local> + 'static,
+        Store::Error: 'static,
+        Trees: MinimizedTreeStore<Local> + 'static
+)]
+impl<Async: FutureForm, Store, Policy, Trees> StorageTasks<Store, Policy, Trees> for Async {
+    fn storage_powerbox<Sp: Spawn<Self> + Clone + Send + Sync + 'static>(
+        storage: Store,
+        policy: Arc<Policy>,
+        minimized_tree_store: Trees,
+        spawner: Sp,
+    ) -> StoragePowerbox<Store, Policy, Self> {
+        let (requests, inbox) = async_channel::unbounded::<Request<Self, Store>>();
+        let state = Arc::<StorageState>::default();
+        let shutdown = state.clone();
+        let task_spawner = spawner.clone();
+        // The worker owns the store, so a `Local` store need not be `Send`. It
+        // ends when the node shuts down, after starting every request already
+        // admitted, so it never keeps a runtime or a task set alive.
+        let worker = Async::from_future(async move {
+            let start = |request: Request<Async, Store>| {
+                let Request {
+                    fetcher,
+                    operation,
+                    tracked,
+                    reply,
+                } = request;
+                let minimized_tree_store = minimized_tree_store.clone();
+                let _task = task_spawner.spawn(Async::from_future(async move {
+                    let update = operation.update();
+                    // Avoid notification clones when nobody observes this tree.
+                    // A watcher joining mid-write waits for settlement, then scans.
+                    let items = if tracked.observed() {
+                        operation.items()
+                    } else {
+                        None
+                    };
+                    let result = tracked
+                        .persist(
+                            &minimized_tree_store,
+                            operation.persist::<Async, Store>(
+                                fetcher.storage(),
+                                fetcher.sedimentree_id(),
+                            ),
+                            update,
+                            items,
+                        )
+                        .await
+                        .map_err(MutationError::Storage);
+                    drop(reply.try_send(result));
+                }));
+            };
+            loop {
+                let received = core::pin::pin!(inbox.recv());
+                let closed = core::pin::pin!(shutdown.wait_closed());
+                match select(received, closed).await {
+                    Either::Left((Ok(request), _)) => start(request),
+                    Either::Left((Err(_), _)) | Either::Right(_) => break,
+                }
+            }
+            while let Ok(request) = inbox.try_recv() {
+                start(request);
+            }
+        });
+        let spawn: Arc<SpawnWorker<Self>> = Arc::new(move |worker| {
+            drop(spawner.spawn(worker));
+        });
+        StoragePowerbox::new(
+            storage,
+            policy,
+            state,
+            Submission::new(requests, worker, spawn),
+        )
+    }
+}
+
 /// Construct node tasks with the appropriate Local or Sendable future bounds.
 ///
 /// Listener, dispatch, and document-sync work share this one implementation of
@@ -3622,57 +3831,46 @@ pub type DispatchOutcomeFor<Conn, Async, Hdl> =
 /// run through the network listener.
 pub trait NodeTasks<
     'a,
-    Store: Storage<Self>,
+    E: Effects<Self>,
     Conn: Connection<Self, WireMsg> + PartialEq + 'a,
-    WireMsg: Encode + Decode + Clone + Send + core::fmt::Debug + 'static,
-    Hdl: Handler<Self, Conn, Message = WireMsg> + RemoteHeadsNotifier,
-    Auth: ConnectionPolicy<Self> + StoragePolicy<Self>,
-    Sign: Signer<Self>,
+    WireMsg: Encode + Decode + Clone + Send + Debug + 'static,
+    Hdl: Handler<Self, Conn, Message = WireMsg> + RemoteHeadsNotifier<Self>,
     Metric: DepthMetric,
-    const SHARDS: usize,
 >:
     FutureForm
     + RunManager<Authenticated<Conn, Self>, WireMsg>
+    + StorageTasks<E::Storage, E::Policy, E::MinimizedTreeStore>
     + peers::SendPushes<Conn, WireMsg>
     + upstream_fetch::AwaitFetch
     + Sized where
-    Hdl::HandlerError: Into<ListenError<Self, Store, Conn, WireMsg>>,
+    Hdl::HandlerError: Into<ListenError<Self, E::Storage, Conn, WireMsg>>,
 {
-    /// Construct a fully initialized powerbox for a node and its handlers.
-    /// Every mutation uses this cache and spawner from its first submission.
-    fn storage_powerbox<Sp: Spawn<Self> + Clone + Send + Sync + 'static>(
-        storage: Store,
-        policy: Arc<Auth>,
-        cache: Arc<BoundedShardedMap<SedimentreeId, MinimizedSedimentree, SHARDS>>,
-        spawner: Sp,
-    ) -> StoragePowerbox<Store, Auth, Self>;
-
-    /// Start document loading, either following connections or collecting once.
-    /// Register before scheduling; streams retain the node until cancellation.
+    /// Register the watch before scheduling its coordinator.
     #[allow(clippy::type_complexity)]
-    fn start_stored<
-        Timer: Timeout<Self> + Clone + Send + Sync + 'a,
-        Sp: Spawn<Self> + Clone + Send + Sync + 'static,
-    >(
-        node: Arc<Subduction<'a, Self, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>>,
+    fn start_watch(
+        node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
-        timeout: CallTimeout,
-        subscribe: bool,
-    ) -> crate::stored::StoredUpdates
+    ) -> WatchStream
     where
         'a: 'static,
-        ManagedConnection<Conn, Self, Timer>:
+        ManagedConnection<Conn, Self, E::Timer>:
+            ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>;
+
+    /// Construct the caller-owned finite fetch; dropping it cancels pending rounds.
+    #[allow(clippy::type_complexity)]
+    fn finite_fetch<'n>(
+        node: &'n Subduction<'a, Self, E, Conn, Hdl, Metric>,
+        id: SedimentreeId,
+    ) -> Self::Future<'n, Result<Option<NonEmpty<Blob>>, crate::watch::LoadError>>
+    where
+        'a: 'static,
+        ManagedConnection<Conn, Self, E::Timer>:
             ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>;
 
     /// Construct the listener future; construction does not submit it to an executor.
     #[allow(clippy::type_complexity)]
-    fn start_listener<
-        Timer: Timeout<Self> + Clone + Send + Sync + 'a,
-        Sp: Spawn<Self> + Clone + Send + Sync + 'static,
-    >(
-        subduction: Arc<
-            Subduction<'a, Self, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>,
-        >,
+    fn start_listener(
+        subduction: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         abort_reg: AbortRegistration,
     ) -> Abortable<Self::Future<'a, ()>>
     where
@@ -3680,22 +3878,17 @@ pub trait NodeTasks<
 
     /// Construct the spawnable future for syncing a single document.
     #[allow(clippy::type_complexity)]
-    fn doc_sync_task<
-        Timer: Timeout<Self> + Clone + Send + Sync + 'a,
-        Sp: Spawn<Self> + Clone + Send + Sync + 'static,
-    >(
-        subduction: Arc<
-            Subduction<'a, Self, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>,
-        >,
+    fn doc_sync_task(
+        subduction: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         peer_id: PeerId,
         id: SedimentreeId,
         subscribe: bool,
         timeout: CallTimeout,
-        sender: async_channel::Sender<DocSyncResult<Self, Store, Conn, WireMsg>>,
+        sender: async_channel::Sender<DocSyncResult<Self, E::Storage, Conn, WireMsg>>,
     ) -> Self::Future<'static, ()>
     where
         'a: 'static,
-        ManagedConnection<Conn, Self, Timer>:
+        ManagedConnection<Conn, Self, E::Timer>:
             ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>;
 
     /// Construct the spawnable future for handling one inbound message in the
@@ -3705,13 +3898,8 @@ pub trait NodeTasks<
     /// `(conn, result)` back through `sender` so the listener's cleanup arm
     /// can tear down a broken connection on error.
     #[allow(clippy::type_complexity)]
-    fn dispatch_task<
-        Timer: Timeout<Self> + Clone + Send + Sync + 'static,
-        Sp: Spawn<Self> + Clone + Send + Sync + 'static,
-    >(
-        subduction: Arc<
-            Subduction<'static, Self, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>,
-        >,
+    fn dispatch_task(
+        subduction: Arc<Subduction<'static, Self, E, Conn, Hdl, Metric>>,
         handler: Arc<Hdl>,
         conn: Authenticated<Conn, Self>,
         msg: WireMsg,
@@ -3730,13 +3918,8 @@ pub trait NodeTasks<
     /// ingestion or strand outgoing-subscription claims. Authorization is
     /// the caller's responsibility; both hooks check it before spawning.
     #[allow(clippy::type_complexity)]
-    fn forward_subscription_task<
-        Timer: Timeout<Self> + Clone + Send + Sync + 'static,
-        Sp: Spawn<Self> + Clone + Send + Sync + 'static,
-    >(
-        subduction: Arc<
-            Subduction<'static, Self, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>,
-        >,
+    fn forward_subscription_task(
+        subduction: Arc<Subduction<'static, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
         originator: PeerId,
         claim: Option<upstream_fetch::FetchToken>,
@@ -3746,202 +3929,124 @@ pub trait NodeTasks<
 #[future_form(
     Sendable where
         Conn: Connection<Sendable, WireMsg> + PartialEq + Clone + Send + Sync + 'static,
-        WireMsg: Encode + Decode + Clone + Send + Sync + core::fmt::Debug + From<SyncMessage> + 'static,
-        Store: Storage<Sendable> + Send + Sync + 'static,
-        Store::Error: Send + 'static,
-        Auth: ConnectionPolicy<Sendable> + StoragePolicy<Sendable> + Send + Sync + 'static,
-        Auth::PutDisallowed: Send + 'static,
-        Auth::FetchDisallowed: Send + 'static,
-        Sign: Signer<Sendable> + Send + Sync + 'static,
+        WireMsg: Encode + Decode + Clone + Send + Sync + Debug + From<SyncMessage> + 'static,
+        E: SendableEffects,
         Metric: DepthMetric + Send + Sync + 'static,
-        Hdl: Handler<Sendable, Conn, Message = WireMsg> + RemoteHeadsNotifier + Send + Sync + 'static,
-        Hdl::HandlerError: Into<ListenError<Sendable, Store, Conn, WireMsg>> + Send + 'static,
+        Hdl: Handler<Sendable, Conn, Message = WireMsg> + RemoteHeadsNotifier<Sendable> + Send + Sync + 'static,
+        Hdl::HandlerError: Into<ListenError<Sendable, E::Storage, Conn, WireMsg>> + Send + 'static,
         Conn::DisconnectionError: Send + 'static,
         Conn::RecvError: Send + 'static,
         Conn::SendError: Send + 'static,
     Local where
         Conn: Connection<Local, WireMsg> + PartialEq + Clone + 'static,
-        WireMsg: Encode + Decode + Clone + Send + core::fmt::Debug + From<SyncMessage> + 'static,
-        Store: Storage<Local> + 'static,
-        Store::Error: 'static,
-        Auth: ConnectionPolicy<Local> + StoragePolicy<Local> + 'static,
-        Sign: Signer<Local> + 'static,
+        WireMsg: Encode + Decode + Clone + Send + Debug + From<SyncMessage> + 'static,
+        E: LocalEffects,
         Metric: DepthMetric + 'static,
-        Hdl: Handler<Local, Conn, Message = WireMsg> + RemoteHeadsNotifier + 'static,
-        Hdl::HandlerError: Into<ListenError<Local, Store, Conn, WireMsg>>
+        Hdl: Handler<Local, Conn, Message = WireMsg> + RemoteHeadsNotifier<Local> + 'static,
+        Hdl::HandlerError: Into<ListenError<Local, E::Storage, Conn, WireMsg>>
 )]
-impl<'a, Async: FutureForm, Conn, Store, WireMsg, Hdl, Auth, Sign, Metric, const SHARDS: usize>
-    NodeTasks<'a, Store, Conn, WireMsg, Hdl, Auth, Sign, Metric, SHARDS> for Async
+impl<'a, Async: FutureForm, E: Effects<Async>, Conn, WireMsg, Hdl, Metric>
+    NodeTasks<'a, E, Conn, WireMsg, Hdl, Metric> for Async
 where
-    Hdl: Handler<Async, Conn, Message = WireMsg> + RemoteHeadsNotifier,
-    Hdl::HandlerError: Into<ListenError<Async, Store, Conn, WireMsg>>,
-    WireMsg: Encode + Decode + Clone + Send + core::fmt::Debug + From<SyncMessage> + 'static,
+    Hdl: Handler<Async, Conn, Message = WireMsg> + RemoteHeadsNotifier<Async>,
+    Hdl::HandlerError: Into<ListenError<Async, E::Storage, Conn, WireMsg>>,
+    WireMsg: Encode + Decode + Clone + Send + Debug + From<SyncMessage> + 'static,
 {
-    fn storage_powerbox<Sp: Spawn<Self> + Clone + Send + Sync + 'static>(
-        storage: Store,
-        policy: Arc<Auth>,
-        cache: Arc<BoundedShardedMap<SedimentreeId, MinimizedSedimentree, SHARDS>>,
-        spawner: Sp,
-    ) -> StoragePowerbox<Store, Auth, Self> {
-        StoragePowerbox::new(
-            storage,
-            policy,
-            Arc::new(move |fetcher, operation| {
-                let (sender, receiver) = async_channel::bounded(1);
-                let cache = cache.clone();
-                // Admission covers submission too. A rejected, never-polled future
-                // must close validity even if its waiter disappears immediately.
-                let tracked = fetcher.coordination().track_mutation();
-                let _task = spawner.spawn(Async::from_future(async move {
-                    let update = operation.update();
-                    // Avoid notification clones when nobody observes this tree.
-                    // A watcher joining mid-write waits for settlement, then scans.
-                    let items = if tracked.observed() {
-                        operation.items()
-                    } else {
-                        None
-                    };
-                    let result = tracked
-                        .persist(
-                            &cache,
-                            operation.persist::<Async, Store>(
-                                fetcher.storage(),
-                                fetcher.sedimentree_id(),
-                            ),
-                            update,
-                            items,
-                        )
-                        .await
-                        .map_err(crate::storage::mutation::MutationError::Storage);
-                    drop(sender.try_send(result));
-                }));
-                receiver
-            }),
-        )
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn start_stored<
-        Timer: Timeout<Self> + Clone + Send + Sync + 'a,
-        Sp: Spawn<Self> + Clone + Send + Sync + 'static,
-    >(
-        node: Arc<Subduction<'a, Self, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>>,
+    #[allow(clippy::type_complexity)]
+    fn start_watch(
+        node: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
-        timeout: CallTimeout,
-        subscribe: bool,
-    ) -> crate::stored::StoredUpdates
+    ) -> WatchStream
     where
         'a: 'static,
-        ManagedConnection<Conn, Self, Timer>:
+        ManagedConnection<Conn, Self, E::Timer>:
             ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>,
     {
         let watch = node.storage.state.watch(id);
         let fetcher = node.storage.local_fetcher(id);
-        // Acknowledged delivery prevents taking a second notification while
-        // this one-slot channel is occupied (also supported without std).
         let (sender, receiver) = async_channel::bounded(1);
-        let terminal = Arc::new(spin::Mutex::new(None));
-        let mut output = stored::Output {
-            sender,
-            terminal: terminal.clone(),
-        };
         let spawner = node.spawner.clone();
+        let terminal = Arc::new(spin::Mutex::new(None));
+        let driver_terminal = terminal.clone();
         let abort = spawner.spawn(Async::from_future(async move {
-            let work = async {
-                let initial = async {
-                    let load_ready = stored::snapshot(&fetcher, &watch, &mut output, true).await?;
-                    // Collecting fetches may finish from storage, but watchers
-                    // must establish sync/subscriptions even for cached trees.
-                    if subscribe || !load_ready {
-                        let node = &node;
-                        let rounds = if subscribe {
-                            stored::connection_rounds(
-                                node.connections_changed.clone(),
-                                || async { node.multiplexers.lock().await.snapshot() },
-                                |conn, mux| async move {
-                                    node.sync_stored_connection(conn, mux, id).await
-                                },
-                            )
-                            .left_stream()
-                        } else {
-                            let peers = node.connected_peer_ids().await;
-                            // Uncapped rounds must not keep later candidates from starting.
-                            let rounds = peers.into_iter().map(|peer| async move {
-                                match node
-                                    .sync_peer(&peer, id, subscribe, CallTimeout::Uncapped)
-                                    .await
-                                {
-                                    Ok(((success, _, _), supplied)) => {
-                                        Ok(success.then_some((peer, supplied)))
-                                    }
-                                    Err(
-                                        IoError::ConnCall(_)
-                                        | IoError::ConnSend(_)
-                                        | IoError::ConnRecv(_),
-                                    ) => Ok(None),
-                                    Err(IoError::StorageInterrupted) => {
-                                        Err(crate::stored::LoadError::Closed)
-                                    }
-                                    Err(
-                                        error @ (IoError::Storage(_)
-                                        | IoError::BlobMismatch(_)
-                                        | IoError::Load(_)),
-                                    ) => {
-                                        Err(crate::stored::LoadError::Operation(error.to_string()))
-                                    }
-                                }
-                            });
-                            rounds.collect::<FuturesUnordered<_>>().right_stream()
-                        };
-                        stored::load(
-                            &fetcher,
-                            &watch,
-                            &mut output,
-                            rounds,
-                            load_ready,
-                            !subscribe,
-                        )
-                        .await?;
-                    }
-                    Ok::<(), crate::stored::LoadError>(())
-                };
-                if let Some(duration) = timeout.resolve(node.default_roundtrip_timeout) {
-                    // Only collecting fetches have an overall deadline.
-                    node.timer
-                        .timeout(duration, Async::from_future(initial))
-                        .await
-                        .map_err(|_| crate::stored::LoadError::TimedOut)??;
-                } else {
-                    initial.await?;
+            let result = {
+                let node = &node;
+                let rounds = watch_driver::connection_rounds(
+                    node.connections_changed.clone(),
+                    || async {
+                        node.multiplexers
+                            .lock()
+                            .await
+                            .snapshot()
+                            .into_iter()
+                            .map(|(conn, mux)| (conn.peer_id(), conn, mux))
+                            .collect()
+                    },
+                    |conn, mux| async move { node.sync_stored_connection(conn, mux, id).await },
+                );
+
+                let work = watch_driver::follow(&fetcher, &watch, &sender, rounds);
+                let closed = fetcher.coordination().wait_closed();
+                futures::pin_mut!(closed, work);
+                match select(closed, work).await {
+                    Either::Left(_) => Err(crate::watch::LoadError::Closed),
+                    Either::Right((result, _)) => result,
                 }
-                // Collecting fetches release their scoped rounds here.
-                // Subscribing loaders keep coordinating connections and stored
-                // updates above until cancellation, shutdown, or a local error.
-                stored::live(&fetcher, &watch, &mut output).await
             };
-            let result = match futures::future::select(
-                alloc::boxed::Box::pin(fetcher.coordination().wait_closed()),
-                alloc::boxed::Box::pin(work),
-            )
-            .await
-            {
-                futures::future::Either::Left(_) => Err(crate::stored::LoadError::Closed),
-                futures::future::Either::Right((result, _)) => result,
-            };
+            drop(watch);
+            // Close delivery without waiting for a stalled reader to make room.
             if let Err(error) = result {
-                *output.terminal.lock() = Some(error);
+                *driver_terminal.lock() = Some(error);
             }
         }));
-        crate::stored::StoredUpdates::new(receiver, terminal, abort)
+        WatchStream::new(receiver, abort, terminal)
     }
 
-    fn start_listener<
-        Timer: Timeout<Self> + Clone + Send + Sync + 'a,
-        Sp: Spawn<Self> + Clone + Send + Sync + 'static,
-    >(
-        subduction: Arc<
-            Subduction<'a, Self, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>,
-        >,
+    #[allow(clippy::type_complexity)]
+    fn finite_fetch<'n>(
+        node: &'n Subduction<'a, Self, E, Conn, Hdl, Metric>,
+        id: SedimentreeId,
+    ) -> Self::Future<'n, Result<Option<NonEmpty<Blob>>, crate::watch::LoadError>>
+    where
+        'a: 'static,
+        ManagedConnection<Conn, Self, E::Timer>:
+            ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>,
+    {
+        Async::from_future(async move {
+            let fetcher = node.storage.local_fetcher(id);
+            if let Some(local) = snapshot::blobs(&fetcher).await? {
+                return Ok(Some(local));
+            }
+            let peers = node.connected_peer_ids().await;
+            // Uncapped rounds must not keep later candidates from starting.
+            let rounds = peers.into_iter().map(|peer| async move {
+                match node
+                    .sync_peer(&peer, id, false, CallTimeout::Uncapped)
+                    .await
+                {
+                    Ok(((success, _, _), supplied)) => Ok(success && supplied),
+                    Err(IoError::ConnCall(_) | IoError::ConnSend(_) | IoError::ConnRecv(_)) => {
+                        Ok(false)
+                    }
+                    Err(IoError::StorageInterrupted) => Err(crate::watch::LoadError::Closed),
+                    Err(
+                        error @ (IoError::Storage(_) | IoError::BlobMismatch(_) | IoError::Load(_)),
+                    ) => Err(crate::watch::LoadError::Operation(error.to_string())),
+                }
+            });
+            let mut rounds = rounds.collect::<FuturesUnordered<_>>();
+
+            while let Some(result) = rounds.next().await {
+                if result? && let Some(blobs) = snapshot::blobs(&fetcher).await? {
+                    return Ok(Some(blobs));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    fn start_listener(
+        subduction: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         abort_reg: AbortRegistration,
     ) -> Abortable<Self::Future<'a, ()>>
     where
@@ -3957,22 +4062,17 @@ where
         )
     }
 
-    fn doc_sync_task<
-        Timer: Timeout<Self> + Clone + Send + Sync + 'a,
-        Sp: Spawn<Self> + Clone + Send + Sync + 'static,
-    >(
-        subduction: Arc<
-            Subduction<'a, Self, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>,
-        >,
+    fn doc_sync_task(
+        subduction: Arc<Subduction<'a, Self, E, Conn, Hdl, Metric>>,
         peer_id: PeerId,
         id: SedimentreeId,
         subscribe: bool,
         timeout: CallTimeout,
-        sender: async_channel::Sender<DocSyncResult<Self, Store, Conn, WireMsg>>,
+        sender: async_channel::Sender<DocSyncResult<Self, E::Storage, Conn, WireMsg>>,
     ) -> Self::Future<'static, ()>
     where
         'a: 'static,
-        ManagedConnection<Conn, Self, Timer>:
+        ManagedConnection<Conn, Self, E::Timer>:
             ManagedCall<Self, WireMsg, SendError = <Conn as Connection<Self, WireMsg>>::SendError>,
     {
         Async::from_future(async move {
@@ -3987,13 +4087,8 @@ where
         })
     }
 
-    fn dispatch_task<
-        Timer: Timeout<Self> + Clone + Send + Sync + 'static,
-        Sp: Spawn<Self> + Clone + Send + Sync + 'static,
-    >(
-        subduction: Arc<
-            Subduction<'static, Self, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>,
-        >,
+    fn dispatch_task(
+        subduction: Arc<Subduction<'static, Self, E, Conn, Hdl, Metric>>,
         handler: Arc<Hdl>,
         conn: Authenticated<Conn, Self>,
         msg: WireMsg,
@@ -4029,13 +4124,8 @@ where
         })
     }
 
-    fn forward_subscription_task<
-        Timer: Timeout<Self> + Clone + Send + Sync + 'static,
-        Sp: Spawn<Self> + Clone + Send + Sync + 'static,
-    >(
-        subduction: Arc<
-            Subduction<'static, Self, Store, Conn, Hdl, Auth, Sign, Timer, Sp, Metric, SHARDS>,
-        >,
+    fn forward_subscription_task(
+        subduction: Arc<Subduction<'static, Self, E, Conn, Hdl, Metric>>,
         id: SedimentreeId,
         originator: PeerId,
         claim: Option<upstream_fetch::FetchToken>,
@@ -4058,6 +4148,7 @@ mod tests {
             FailingSendMockConnection, InstantTimeout, TokioSpawn, test_signer,
         },
         handler::sync::SyncHandler,
+        minimized_tree_store::memory::MemoryMinimizedTreeStore,
         nonce_cache::NonceCache,
         policy::open::OpenPolicy,
         storage::memory::MemoryStorage,
@@ -4073,15 +4164,14 @@ mod tests {
         id::SedimentreeId,
         loose_commit::{LooseCommit, id::CommitId},
     };
+    use subduction_crypto::signer::memory::MemorySigner;
     use testresult::TestResult;
 
     type ReconstructionHandler = SyncHandler<
         Sendable,
-        MemoryStorage,
+        Config<MemoryStorage, OpenPolicy, MemorySigner, InstantTimeout, TokioSpawn>,
         FailingSendMockConnection,
-        OpenPolicy,
         CountLeadingZeroBytes,
-        TokioSpawn,
     >;
 
     /// Keep submitted work unpolled to distinguish handing off cleanup from
@@ -4133,13 +4223,12 @@ mod tests {
     async fn failure_cleanup_handoff_survives_cancellation() -> TestResult {
         use crate::connection::test_utils::MockConnection;
         let spawner = RecordingSpawn::default();
-        let (node, _handler, _listener, _manager) =
-            builder::SubductionBuilder::<_, _, _, _, _, _, 256>::new()
-                .signer(test_signer())
-                .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
-                .spawner(spawner.clone())
-                .timer(InstantTimeout)
-                .build::<Sendable, MockConnection>();
+        let (node, _handler, _listener, _manager) = builder::SubductionBuilder::new()
+            .signer(test_signer())
+            .storage(MemoryStorage::new(), Arc::new(OpenPolicy))
+            .spawner(spawner.clone())
+            .timer(InstantTimeout)
+            .build::<Sendable, MockConnection>();
         let conn = MockConnection::new().authenticated();
         node.add_connection(conn.clone()).await?;
 
@@ -4197,46 +4286,39 @@ mod tests {
         (head, boundary, checkpoints, blob)
     }
 
-    /// Keystone invariant for the in-RAM sedimentree LRU cache: a tree must
-    /// be fully reconstructable from durable storage alone, with no help
-    /// from the in-RAM map.
+    /// Keystone invariant for the minimized tree store: a tree must be fully
+    /// reconstructable from durable storage alone, with no help from the
+    /// store.
     ///
-    /// Storage is the source of truth; the in-RAM
-    /// [`BoundedShardedMap`](crate::collections::bounded_sharded_map::BoundedShardedMap)
-    /// is a cache. Every write persists to storage *before* (or independent
-    /// of) the in-RAM mutation, so dropping a tree from RAM and reloading it
-    /// from storage is lossless. This test pins that invariant — if a future
-    /// change ever leaves data only in the in-RAM tree, eviction would
-    /// silently lose it and this test fails.
+    /// Storage is the source of truth; the store holds derived data. Every
+    /// write persists to storage *before* (or independent of) its store
+    /// update, so dropping a tree from the store and reloading it from
+    /// storage is lossless. This test pins that invariant — if a future
+    /// change ever leaves data only in the store, eviction would silently
+    /// lose it and this test fails.
     ///
     /// Procedure: write commits + fragments via the public store API,
-    /// snapshot the resident (minimized) tree, evict it from the in-RAM map
-    /// *only* (`BoundedShardedMap::remove` does not touch storage), rebuild
+    /// snapshot the resident (minimized) tree, evict it from the store
+    /// *only* (`MemoryMinimizedTreeStore::evict` does not touch storage), rebuild
     /// from storage exactly as hydration does, and assert equality.
     #[tokio::test]
     async fn tree_is_reconstructable_from_storage_alone() -> TestResult {
-        let sedimentrees: Arc<BoundedShardedMap<SedimentreeId, MinimizedSedimentree>> =
-            Arc::new(BoundedShardedMap::with_key(0, 0));
+        let minimized_tree_store =
+            MemoryMinimizedTreeStore::from_map(BoundedShardedMap::with_key(0, 0));
         let connections = Arc::new(Mutex::new(Map::new()));
         let subscriptions = Arc::new(Mutex::new(Map::new()));
-        let storage = <Sendable as NodeTasks<
-            'static,
+        let storage = <Sendable as StorageTasks<
             MemoryStorage,
-            FailingSendMockConnection,
-            SyncMessage,
-            ReconstructionHandler,
             OpenPolicy,
-            subduction_crypto::signer::memory::MemorySigner,
-            CountLeadingZeroBytes,
-            256,
+            MemoryMinimizedTreeStore,
         >>::storage_powerbox(
             MemoryStorage::new(),
             Arc::new(OpenPolicy),
-            sedimentrees.clone(),
+            minimized_tree_store.clone(),
             TokioSpawn,
         );
-        let handler = Arc::new(SyncHandler::new(
-            sedimentrees.clone(),
+        let handler: Arc<ReconstructionHandler> = Arc::new(SyncHandler::new(
+            minimized_tree_store.clone(),
             connections.clone(),
             subscriptions.clone(),
             storage.clone(),
@@ -4244,21 +4326,11 @@ mod tests {
             TokioSpawn,
         ));
 
-        let (subduction, _listener_fut, _actor_fut) = Subduction::<
-            '_,
-            Sendable,
-            _,
-            FailingSendMockConnection,
-            _,
-            _,
-            _,
-            InstantTimeout,
-            _,
-        >::new(
+        let (subduction, _listener_fut, _actor_fut) = Subduction::new(
             handler,
             None,
             test_signer(),
-            sedimentrees.clone(),
+            minimized_tree_store.clone(),
             connections,
             subscriptions,
             storage.clone(),
@@ -4283,20 +4355,20 @@ mod tests {
             .store_fragment(id, fhead, fboundary, &fcheckpoints, fblob)
             .await?;
 
-        // Snapshot the resident tree, then evict it from the in-RAM map
+        // Snapshot the resident tree, then evict it from the store
         // ONLY (this does not delete anything from storage). The writes ran
         // `minimize_tree`, so the resident wrapper is clean; take its inner
         // (minimal) tree for comparison with the rehydrated minimal form.
-        let resident = sedimentrees
-            .get_cloned(&id)
+        let resident = minimized_tree_store
+            .get_cloned(id)
             .await
             .ok_or("tree should be resident after writes")?
             .into_tree();
-        let evicted = sedimentrees.remove(&id).await;
+        let evicted = minimized_tree_store.evict(id).await;
         assert!(evicted.is_some(), "tree should have been in the map");
         assert!(
-            sedimentrees.get_cloned(&id).await.is_none(),
-            "tree must be gone from the in-RAM map after eviction"
+            minimized_tree_store.get_cloned(id).await.is_none(),
+            "tree must be gone from the store after eviction"
         );
 
         // Reconstruct purely from storage, exactly as hydration does.
@@ -4316,7 +4388,7 @@ mod tests {
 
         assert!(
             !loaded_commits.is_empty() || !loaded_fragments.is_empty(),
-            "storage must hold the persisted data after in-RAM eviction"
+            "storage must hold the persisted data after store eviction"
         );
 
         let rehydrated =

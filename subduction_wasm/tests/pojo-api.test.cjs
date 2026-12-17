@@ -146,13 +146,15 @@ test('callback storage failures retain their cause and corrupt blobs are rejecte
     await n.storeCommit(id(1), input());
     const stored = await storage.loadCommit(id(1), id(2));
     const cause = new Error('backend failure');
-    storage.loadAllCommits = () => { throw cause; };
+    const loadMetas = storage.loadAllCommitMetas;
+    storage.loadAllCommitMetas = () => { throw cause; };
     // A fresh node has no resident metadata and must load through the callback.
     const other = node(t, { storage });
     await assert.rejects(other.getHeads(id(1)), error => error.name === 'SedimentreeStorageError' && error.cause === cause);
+    storage.loadAllCommitMetas = loadMetas;
     storage.loadAllCommits = async () => [{ signed: stored.signed, blob: Uint8Array.of(99) }];
     const third = node(t, { storage });
-    await assert.rejects(third.getHeads(id(1)), error => error.name === 'SedimentreeStorageError');
+    await assert.rejects(third.getBlobs(id(1)), error => error.name === 'SedimentreeStorageError');
 });
 
 test('link, hex policies, result keys and live streams work without value wrappers', async t => {
@@ -175,6 +177,39 @@ test('link, hex policies, result keys and live streams work without value wrappe
         for (;;) { const { value } = await deadline(stream.next()); if (value.type === 'commit') { assert.equal(value.metadata.head, id(2)); break; } }
     } finally { stream.close(); }
     assert.equal(checked.length, 2);
+});
+
+test('peer snapshots are complete plain objects and synced follows accepted data', async t => {
+    const a = node(t), b = node(t);
+    const stream = a.loadAndWatch(id(1));
+    const next = async () => {
+        const result = await deadline(stream.next());
+        assert.equal(result.done, false);
+        plain(result.value);
+        return result.value;
+    };
+    try {
+        assert.deepEqual(await next(), { type: 'storageChecked' });
+        assert.deepEqual(await next(), { type: 'peerStates', peers: [] });
+        await b.storeCommit(id(1), input());
+        await deadline(Subduction.link(a, b));
+        const syncing = await next();
+        assert.equal(syncing.type, 'peerStates');
+        assert.equal(syncing.peers.length, 1);
+        const peerId = syncing.peers[0].peerId;
+        assert.match(peerId, /^[0-9a-f]{64}$/);
+        assert.deepEqual(syncing.peers[0].status, { state: 'syncing' });
+        const commit = await next();
+        assert.equal(commit.type, 'commit');
+        assert.equal(commit.metadata.head, id(2));
+        const synced = await next();
+        assert.deepEqual(synced, { type: 'peerStates', peers: [{ peerId, status: { state: 'synced' } }] });
+        assert.ok(synced.peers.every(p => p.status.state === 'synced'));
+        await a.disconnectAll();
+        await b.disconnectAll();
+        assert.deepEqual(await next(), { type: 'peerStates', peers: [] });
+        assert.deepEqual(syncing.peers[0].status, { state: 'syncing' }, 'old snapshots remain independent');
+    } finally { stream.close(); }
 });
 
 test('custom structural transports authenticate known peers and clean up mismatches', async t => {
@@ -304,6 +339,14 @@ test('constructor validates numeric options and initial signer identity', () => 
     assert.throws(() => new Subduction({ signer: { sign() {}, verifyingKey() { throw reason; } }, storage }), e => e === reason);
 });
 
+test('keyhive methods require a keyhive option with every KeyhiveAccess method', async t => {
+    const signer = createMemorySigner(), storage = createMemoryStorage();
+    assert.throws(() => new Subduction({ signer, storage, keyhive: { id() {} } }), /contactCard/);
+    const n = node(t);
+    await assert.rejects(n.refreshKeyhiveCache(), /without a keyhive/);
+    await assert.rejects(n.syncKeyhiveWithPeer(id(1)), /without a keyhive/);
+});
+
 test('admitted custom transports are owned even when close precedes the first poll', async t => {
     const n = node(t);
     let closes = 0;
@@ -329,4 +372,80 @@ test('custom metrics receive canonical commit IDs and return numeric depths', as
     const [metadata] = await n.getCommits(id(1));
     const wrongSize = { ...metadata, blobMeta: { ...metadata.blobMeta, sizeBytes: 2 } };
     await assert.rejects(n.storeBuiltBatch(id(1), { commits: [{ metadata: wrongSize, blob: input().blob }] }), /bigint/);
+});
+
+// onRemoteHeads: reports are filtered per (peer, tree) and forwarded only when the heads change.
+
+/** Resolve once `count()` stops changing for `ms`; reject if it is still changing after 5 s. */
+async function quiet(count, ms = 300) {
+    const end = Date.now() + 5000;
+    let last = count();
+    for (;;) {
+        await new Promise(resolveSleep => setTimeout(resolveSleep, ms));
+        const now = count();
+        if (now === last) return now;
+        if (Date.now() > end) throw new Error(`onRemoteHeads still firing after 5 s (${now} callbacks)`);
+        last = now;
+    }
+}
+
+/** A node that records every `onRemoteHeads` call, and optionally syncs back from it. */
+function watched(t, { syncBack = false } = {}) {
+    const seen = [];
+    const signer = createMemorySigner();
+    const n = node(t, {
+        signer,
+        onRemoteHeads: (tree, peer, heads) => {
+            seen.push({ tree, peer, heads });
+            if (syncBack) queueMicrotask(() => { n.syncWithPeer(peer, tree).catch(() => {}); });
+        },
+    });
+    return { n, seen, peer: signer.peerId() };
+}
+
+const sorted = heads => [...(heads ?? [])].sort();
+
+test('onRemoteHeads goes quiet when the app syncs on every callback', async t => {
+    const a = watched(t, { syncBack: true }), b = watched(t, { syncBack: true });
+    await deadline(Subduction.link(a.n, b.n));
+    await deadline(b.n.syncWithPeer(a.peer, id(9)));
+    for (let k = 1; k <= 5; k++) await a.n.addCommit(id(9), input(k));
+    await quiet(() => a.seen.length + b.seen.length);
+    assert.deepEqual(sorted(await b.n.getHeads(id(9))), sorted(await a.n.getHeads(id(9))));
+});
+
+test('syncing a converged tree again reports nothing', async t => {
+    const a = watched(t), b = watched(t);
+    await deadline(Subduction.link(a.n, b.n));
+    await a.n.storeCommit(id(8), input(3));
+    await deadline(b.n.syncWithPeer(a.peer, id(8)));
+    const before = b.seen.length;
+    assert.ok(before >= 1, 'the first sync reports the heads');
+    for (let k = 0; k < 5; k++) await deadline(b.n.syncWithPeer(a.peer, id(8)));
+    assert.equal(b.seen.length, before);
+});
+
+test('reported heads are sorted and deduplicated', async t => {
+    const a = watched(t), b = watched(t);
+    await deadline(Subduction.link(a.n, b.n));
+    // Hash-derived heads, so set order is unrelated to sorted order.
+    const heads = Array.from({ length: 8 }, (_, k) => require('node:crypto').createHash('sha256').update(`head ${k}`).digest('hex'));
+    for (const [k, head] of heads.entries()) await a.n.storeCommit(id(6), { head, parents: [], blob: Uint8Array.of(k) });
+    await deadline(b.n.syncWithPeer(a.peer, id(6)));
+    const reported = b.seen.at(-1).heads;
+    assert.deepEqual(reported, [...heads].sort());
+});
+
+test('disconnectAll clears the filter, so a re-linked peer is reported again', async t => {
+    const a = watched(t), b = watched(t);
+    await deadline(Subduction.link(a.n, b.n));
+    await a.n.storeCommit(id(5), input(4));
+    await deadline(b.n.syncWithPeer(a.peer, id(5)));
+    await deadline(b.n.syncWithPeer(a.peer, id(5)));
+    const before = b.seen.length;
+    assert.equal(before, 1, 'an unchanged re-sync reports nothing');
+    await deadline(b.n.disconnectAll());
+    await deadline(Subduction.link(a.n, b.n));
+    await deadline(b.n.syncWithPeer(a.peer, id(5)));
+    assert.equal(b.seen.length, before + 1);
 });

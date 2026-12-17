@@ -1,6 +1,6 @@
 [package]
 name = "subduction_core"
-version = "0.21.0"
+version = "0.22.0"
 description = "Subduction: sync protocol for replicating Sedimentrees between peers"
 
 categories = ["web-programming"]
@@ -41,7 +41,7 @@ criterion_pprof = { workspace = true }
 futures = { workspace = true, features = ["executor"] }
 metrics-util = { workspace = true }
 rand = { workspace = true, features = ["std_rng"] }
-subduction_core = { path = ".", features = ["bolero", "metrics", "std", "test_utils"] }
+subduction_core = { path = ".", features = ["bolero", "conformance", "metrics", "std", "test_utils"] }
 testresult = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 
@@ -65,6 +65,10 @@ harness = false
 name = "listen_dispatch_local"
 harness = false
 
+[[bench]]
+name = "tree_store"
+harness = false
+
 [[test]]
 name = "connections_gauge"
 required-features = ["metrics"]
@@ -73,13 +77,16 @@ required-features = ["metrics"]
 default = []
 arbitrary = ["dep:arbitrary", "sedimentree_core/arbitrary", "subduction_crypto/arbitrary"]
 bolero = ["dep:bolero", "arbitrary", "sedimentree_core/bolero", "subduction_crypto/bolero"]
+# `MinimizedTreeStore` conformance checks for store implementations. Pulls in
+# no executor, so it builds for every target, including Wasm.
+conformance = ["arbitrary", "std"]
 metrics = ["dep:metrics", "std"]
 serde = ["dep:serde", "ed25519-dalek/serde", "subduction_crypto/serde"]
 serde-std = ["serde/std"]
 std = [
   "async-channel/std",
   "async-lock/std",
-  "ed25519-dalek/std",
+  "ed25519-dalek/alloc",
   "futures/std",
   "nonempty/std",
   "sedimentree_core/std",

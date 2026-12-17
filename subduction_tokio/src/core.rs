@@ -15,36 +15,23 @@ use std::{sync::Arc, time::Duration};
 use subduction_core::{
     authenticated::Authenticated,
     connection::stats::SyncStats,
+    effects::config::Config,
     handler::sync::SyncHandler,
     peer::id::PeerId,
     policy::{connection::ConnectionPolicy, storage::StoragePolicy},
     storage::traits::Storage,
-    stored::StoredUpdates,
     subduction::{Subduction, builder::SubductionBuilder},
     timeout::call::CallTimeout,
     transport::message::MessageTransport,
+    watch::WatchStream,
 };
 
 pub(crate) type Connection = Authenticated<MessageTransport<ErasedTransport>, Sendable>;
-type Handler<S, P> = SyncHandler<
-    Sendable,
-    S,
-    MessageTransport<ErasedTransport>,
-    P,
-    CountLeadingZeroBytes,
-    ManagedSpawn,
->;
-type Node<S, P> = Subduction<
-    'static,
-    Sendable,
-    S,
-    MessageTransport<ErasedTransport>,
-    Handler<S, P>,
-    P,
-    SharedSigner,
-    Timer,
-    ManagedSpawn,
->;
+type Cfg<S, P> = Config<S, P, SharedSigner, Timer, ManagedSpawn>;
+type Handler<S, P> =
+    SyncHandler<Sendable, Cfg<S, P>, MessageTransport<ErasedTransport>, CountLeadingZeroBytes>;
+type Node<S, P> =
+    Subduction<'static, Sendable, Cfg<S, P>, MessageTransport<ErasedTransport>, Handler<S, P>>;
 
 /// Existing local-response sync result, not a remote acknowledgement.
 #[derive(Debug, Clone)]
@@ -59,7 +46,7 @@ pub struct PeerSyncReport {
 
 pub(crate) trait Core: Send + Sync {
     fn shutdown(&self);
-    fn load_and_watch(&self, id: SedimentreeId) -> StoredUpdates;
+    fn load_and_watch(&self, id: SedimentreeId) -> WatchStream;
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn remove(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>>;
     fn store(
@@ -97,7 +84,7 @@ where
     fn shutdown(&self) {
         self.0.shutdown();
     }
-    fn load_and_watch(&self, id: SedimentreeId) -> StoredUpdates {
+    fn load_and_watch(&self, id: SedimentreeId) -> WatchStream {
         self.0.load_and_watch(id)
     }
     fn add(&self, connection: Connection) -> BoxFuture<'_, Result<(), Error>> {

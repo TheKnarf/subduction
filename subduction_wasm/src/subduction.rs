@@ -12,6 +12,7 @@ use crate::{
         WasmInitError, WasmIoError, WasmLongPollConnectError, WasmWriteError,
     },
     handler::{JsFrameHandler, WasmComposedHandler, WasmKeyhiveHandler},
+    keyhive::{KeyhiveSync, access::JsKeyhiveAccess},
     policy::{
         JsPolicy,
         ephemeral::{JsEphemeralPolicy, make_open_ephemeral_policy},
@@ -31,6 +32,7 @@ use crate::{
 use alloc::{
     boxed::Box,
     collections::BTreeSet,
+    rc::Rc,
     string::{String, ToString},
     sync::Arc,
     vec::Vec,
@@ -50,15 +52,16 @@ use sedimentree_core::{
 };
 use sedimentree_wasm::storage::{JsStorage, JsStorageError};
 use subduction_core::{
-    collections::bounded_sharded_map::BoundedShardedMap,
+    effects::config::Config,
     handler::sync::SyncHandler,
     handshake::audience::DiscoveryId,
+    minimized_tree_store::memory::MemoryMinimizedTreeStore,
     multiplexer::DEFAULT_ROUNDTRIP_TIMEOUT,
     nonce_cache::NonceCache,
     peer::{counter::PeerCounter, id::PeerId},
     spawn::Spawn,
     subduction::{
-        NodeTasks, Subduction,
+        StorageTasks, Subduction,
         per_peer_sync::{PeerSyncEntry, PerPeerSync},
         request::FragmentRequested,
     },
@@ -73,7 +76,7 @@ use subduction_ephemeral::{
     message::{EphemeralMessage, EphemeralPayload},
     topic::Topic,
 };
-use subduction_keyhive::KeyhiveMessage;
+use subduction_keyhive::{KeyhiveMessage, SyncMode};
 use wasm_bindgen::prelude::*;
 
 #[path = "api.rs"]
@@ -90,19 +93,13 @@ pub type NodeConnection = MessageTransport<ManagedTransport>;
 pub type PeerSyncResult = PeerSyncEntry<NodeConnection, Local, JsTransportError>;
 /// Core broadcast result, without a JS map wrapper.
 pub type PeerSyncResults = PerPeerSync<NodeConnection, Local, JsTransportError>;
-type NodeCore = Subduction<
-    'static,
-    Local,
-    JsStorage,
-    NodeConnection,
-    WasmComposedHandler,
-    JsPolicy,
-    JsSigner,
-    JsTimeout,
-    WasmSpawn,
-    JsDepthMetric,
-    WASM_SHARD_COUNT,
->;
+/// The effects every Wasm node is built from.
+pub(crate) type WasmEffects =
+    Config<JsStorage, JsPolicy, JsSigner, JsTimeout, WasmSpawn, WasmTreeStore>;
+/// Where a Wasm node keeps its minimized trees.
+pub(crate) type WasmTreeStore = MemoryMinimizedTreeStore<WASM_SHARD_COUNT>;
+type NodeCore =
+    Subduction<'static, Local, WasmEffects, NodeConnection, WasmComposedHandler, JsDepthMetric>;
 type NodeEphemeral = EphemeralHandler<Local, NodeConnection, JsEphemeralPolicy, JsClock, WasmSpawn>;
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -119,6 +116,7 @@ pub struct Node {
     js_storage: JsValue,
     ephemeral_handler: NodeEphemeral,
     keyhive_handler: Arc<Mutex<Option<JsFrameHandler>>>,
+    keyhive: Option<Rc<KeyhiveSync>>,
     runtime: Runtime,
     ephemeral_task: AbortHandle,
 }
@@ -164,30 +162,21 @@ impl Node {
         let spawner = runtime.spawner();
         let connections = Arc::new(Mutex::new(Map::new()));
         let subscriptions = Arc::new(Mutex::new(Map::new()));
-        let sedimentrees = Arc::new(BoundedShardedMap::new().with_capacity(max_resident));
-        let powerbox = <Local as NodeTasks<
-            'static,
-            JsStorage,
-            NodeConnection,
-            WireMessage,
-            WasmComposedHandler,
-            JsPolicy,
-            JsSigner,
-            JsDepthMetric,
-            WASM_SHARD_COUNT,
-        >>::storage_powerbox(
-            opts_storage,
-            Arc::new(policy),
-            sedimentrees.clone(),
-            spawner.clone(),
-        );
+        let minimized_tree_store = WasmTreeStore::with_capacity(max_resident);
+        let powerbox =
+            <Local as StorageTasks<JsStorage, JsPolicy, WasmTreeStore>>::storage_powerbox(
+                opts_storage,
+                Arc::new(policy),
+                minimized_tree_store.clone(),
+                spawner.clone(),
+            );
 
         let observer = match opts.on_remote_heads() {
             Some(f) => JsRemoteHeadsObserver::with_callback(f),
             None => JsRemoteHeadsObserver::new(),
         };
         let sync_handler = SyncHandler::with_remote_heads_observer(
-            sedimentrees.clone(),
+            minimized_tree_store.clone(),
             connections.clone(),
             subscriptions.clone(),
             powerbox.clone(),
@@ -195,6 +184,8 @@ impl Node {
             observer,
             spawner.clone(),
         )
+        // Not required: receivers reset their marks on each new connection.
+        // Kept until the seeding is removed across the workspace.
         .with_send_counter(PeerCounter::with_seed(date_now_micros_seed));
         let eph_policy = opts
             .ephemeral_policy()
@@ -209,16 +200,23 @@ impl Node {
         let ephemeral_for_node = ephemeral_handler.clone();
         let send_counter = sync_handler.send_counter().clone();
         let keyhive_handler = Arc::new(Mutex::new(None));
+        let keyhive = opts.keyhive().map(|access| {
+            Rc::new(KeyhiveSync::new(
+                access,
+                opts.on_keyhive_outcome(),
+                connections.clone(),
+            ))
+        });
         let handler = Arc::new(WasmComposedHandler::new(
             sync_handler,
             ephemeral_handler,
-            WasmKeyhiveHandler::new(keyhive_handler.clone()),
+            WasmKeyhiveHandler::new(keyhive_handler.clone(), keyhive.clone()),
         ));
         let (core, listener_fut, manager_fut) = Subduction::new(
             handler,
             discovery_id,
             signer,
-            sedimentrees,
+            minimized_tree_store,
             connections,
             subscriptions,
             powerbox,
@@ -261,6 +259,7 @@ impl Node {
             js_storage,
             ephemeral_handler: ephemeral_for_node,
             keyhive_handler,
+            keyhive,
             runtime,
             ephemeral_task,
         })
@@ -276,6 +275,11 @@ impl Node {
         let fresh = self.core.add_connection(managed).await?;
         if fresh {
             self.ephemeral_handler.subscribe_peer(peer).await;
+            if let Some(keyhive) = &self.keyhive
+                && let Err(e) = keyhive.add_peer(peer).await
+            {
+                tracing::warn!(%peer, "keyhive could not register the peer: {e}");
+            }
         }
         Ok(fresh)
     }
@@ -752,6 +756,37 @@ impl Node {
             })
             .await
     }
+    /// Start a keyhive sync round with a connected peer, as `mode` says.
+    pub async fn sync_keyhive_with_peer(
+        &self,
+        peer: &PeerId,
+        mode: SyncMode,
+    ) -> Result<(), JsValue> {
+        self.runtime
+            .run::<_, JsValue>(async {
+                self.builtin_keyhive()?
+                    .sync_with_peer(*peer, mode)
+                    .await
+                    .map_err(|e| JsValue::from_str(&e.to_string()))
+            })
+            .await
+    }
+    /// Rebuild the keyhive event cache if keyhive's op count has changed.
+    pub async fn refresh_keyhive_cache(&self) -> Result<(), JsValue> {
+        self.runtime
+            .run::<_, JsValue>(async {
+                self.builtin_keyhive()?
+                    .refresh_cache()
+                    .await
+                    .map_err(|e| JsValue::from_str(&e.to_string()))
+            })
+            .await
+    }
+    fn builtin_keyhive(&self) -> Result<&KeyhiveSync, JsValue> {
+        self.keyhive
+            .as_deref()
+            .ok_or_else(|| JsValue::from_str("Subduction was constructed without a keyhive"))
+    }
     /// List known trees.
     pub async fn sedimentree_ids(&self) -> Result<Vec<SedimentreeId>, JsValue> {
         self.runtime.run_value(self.core.sedimentree_ids()).await
@@ -835,6 +870,10 @@ extern "C" {
     fn on_remote_heads(this: &JsSubductionOptions) -> Option<js_sys::Function>;
     #[wasm_bindgen(method, getter, js_name = onEphemeral)]
     fn on_ephemeral(this: &JsSubductionOptions) -> Option<js_sys::Function>;
+    #[wasm_bindgen(method, getter)]
+    fn keyhive(this: &JsSubductionOptions) -> Option<JsKeyhiveAccess>;
+    #[wasm_bindgen(method, getter, js_name = onKeyhiveOutcome)]
+    fn on_keyhive_outcome(this: &JsSubductionOptions) -> Option<js_sys::Function>;
     #[wasm_bindgen(method, getter, js_name = defaultTimeoutMilliseconds)]
     fn default_timeout_milliseconds(this: &JsSubductionOptions) -> Option<u32>;
 }

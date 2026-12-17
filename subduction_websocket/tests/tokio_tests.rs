@@ -1,7 +1,7 @@
 //! Comprehensive tests for tokio WebSocket client and server
 
 use future_form::Sendable;
-use rand::RngCore;
+use rand::Rng;
 use sedimentree_core::{
     blob::Blob, depth::CountLeadingZeroBytes, id::SedimentreeId, loose_commit::id::CommitId,
 };
@@ -13,6 +13,7 @@ use std::{
 };
 use subduction_core::{
     connection::{Connection, Reconnect, message::SyncMessage},
+    effects::config::Config,
     handler::sync::SyncHandler,
     handshake::audience::Audience,
     nonce_cache::NonceCache,
@@ -54,103 +55,62 @@ fn test_signer(seed: u8) -> MemorySigner {
 
 fn random_blob() -> Blob {
     let mut bytes = [0u8; 64];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     Blob::new(bytes.to_vec())
 }
 
 fn random_commit() -> (CommitId, BTreeSet<CommitId>, Blob) {
     let blob = random_blob();
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     (CommitId::new(bytes), BTreeSet::new(), blob)
 }
 
 fn random_commit_id() -> CommitId {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     CommitId::new(bytes)
 }
+
+type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, TimeoutTokio, TokioSpawn>;
 
 type TestSubduction = Arc<
     Subduction<
         'static,
         Sendable,
-        MemoryStorage,
+        Cfg,
         TokioWebSocketClient<MemorySigner>,
-        SyncHandler<
-            Sendable,
-            MemoryStorage,
-            TokioWebSocketClient<MemorySigner>,
-            OpenPolicy,
-            CountLeadingZeroBytes,
-            TokioSpawn,
-        >,
-        OpenPolicy,
-        MemorySigner,
-        TimeoutTokio,
-        TokioSpawn,
+        SyncHandler<Sendable, Cfg, TokioWebSocketClient<MemorySigner>, CountLeadingZeroBytes>,
     >,
 >;
 
-type TestHandler = Arc<
-    SyncHandler<
-        Sendable,
-        MemoryStorage,
-        TokioWebSocketClient<MemorySigner>,
-        OpenPolicy,
-        CountLeadingZeroBytes,
-        TokioSpawn,
-    >,
->;
+type TestHandler =
+    Arc<SyncHandler<Sendable, Cfg, TokioWebSocketClient<MemorySigner>, CountLeadingZeroBytes>>;
+
+type TrackedCfg = Config<MemoryStorage, OpenPolicy, MemorySigner, TimeoutTokio, TrackedTokioSpawn>;
 
 type ServerSubduction = Arc<
     Subduction<
         'static,
         Sendable,
-        MemoryStorage,
+        TrackedCfg,
         MessageTransport<subduction_websocket::tokio::unified::UnifiedWebSocket>,
         SyncHandler<
             Sendable,
-            MemoryStorage,
+            TrackedCfg,
             MessageTransport<subduction_websocket::tokio::unified::UnifiedWebSocket>,
-            OpenPolicy,
             CountLeadingZeroBytes,
-            TrackedTokioSpawn,
         >,
-        OpenPolicy,
-        MemorySigner,
-        TimeoutTokio,
-        TrackedTokioSpawn,
     >,
 >;
 
 type ServerHandler = Arc<
     SyncHandler<
         Sendable,
-        MemoryStorage,
+        TrackedCfg,
         MessageTransport<subduction_websocket::tokio::unified::UnifiedWebSocket>,
-        OpenPolicy,
         CountLeadingZeroBytes,
-        TrackedTokioSpawn,
     >,
->;
-
-type ClientSyncHandler = SyncHandler<
-    Sendable,
-    MemoryStorage,
-    TokioWebSocketClient<MemorySigner>,
-    OpenPolicy,
-    CountLeadingZeroBytes,
-    TokioSpawn,
->;
-
-type ServerSyncHandler = SyncHandler<
-    Sendable,
-    MemoryStorage,
-    MessageTransport<subduction_websocket::tokio::unified::UnifiedWebSocket>,
-    OpenPolicy,
-    CountLeadingZeroBytes,
-    TrackedTokioSpawn,
 >;
 
 #[allow(clippy::type_complexity)]
@@ -159,18 +119,7 @@ fn setup_client_subduction(
 ) -> (
     TestSubduction,
     TestHandler,
-    ListenerFuture<
-        'static,
-        Sendable,
-        MemoryStorage,
-        TokioWebSocketClient<MemorySigner>,
-        ClientSyncHandler,
-        OpenPolicy,
-        MemorySigner,
-        TimeoutTokio,
-        TokioSpawn,
-        CountLeadingZeroBytes,
-    >,
+    ListenerFuture<'static, Sendable>,
     subduction_core::connection::manager::ManagerFuture<Sendable>,
 ) {
     SubductionBuilder::new()
@@ -187,18 +136,7 @@ fn setup_server_subduction(
 ) -> (
     ServerSubduction,
     ServerHandler,
-    ListenerFuture<
-        'static,
-        Sendable,
-        MemoryStorage,
-        MessageTransport<subduction_websocket::tokio::unified::UnifiedWebSocket>,
-        ServerSyncHandler,
-        OpenPolicy,
-        MemorySigner,
-        TimeoutTokio,
-        TrackedTokioSpawn,
-        CountLeadingZeroBytes,
-    >,
+    ListenerFuture<'static, Sendable>,
     subduction_core::connection::manager::ManagerFuture<Sendable>,
 ) {
     SubductionBuilder::new()

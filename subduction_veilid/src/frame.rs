@@ -21,7 +21,7 @@
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 
-use rand::RngCore;
+use rand::Rng;
 use thiserror::Error;
 
 /// Wire protocol version carried in every frame and reply.
@@ -83,7 +83,7 @@ impl SessionId {
     #[must_use]
     pub fn random() -> Self {
         let mut bytes = [0u8; SESSION_ID_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        rand::rand_core::UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut bytes);
         Self(bytes)
     }
 

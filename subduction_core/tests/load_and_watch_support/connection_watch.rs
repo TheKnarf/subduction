@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, time::Duration};
 use subduction_core::{
     peer::id::PeerId,
     storage::memory::MemoryStorage,
-    stored::{StoredEvent, StoredItem, StoredUpdates},
+    watch::{StoredItem, WatchEvent, WatchStream},
 };
 
 async fn seed(node: &Node, id: SedimentreeId, value: u8) {
@@ -20,9 +20,10 @@ async fn seed(node: &Node, id: SedimentreeId, value: u8) {
     .await
     .expect("seed");
 }
-async fn synced(stream: &mut StoredUpdates, peer: PeerId) {
+async fn synced(stream: &mut WatchStream, peer: PeerId) {
     loop {
-        if matches!(next(stream).await, StoredEvent::PeerSynced { peer_id } if peer_id == peer) {
+        if matches!(next(stream).await, WatchEvent::PeerStates { peers } if crate::is_synced(&peers, peer))
+        {
             return;
         }
     }
@@ -37,7 +38,7 @@ async fn contains(node: &Node, id: SedimentreeId, value: u8) {
             .any(|blob| blob.as_slice() == [value])
     );
 }
-async fn push(node: &Node, stream: &mut StoredUpdates, id: SedimentreeId, value: u8) {
+async fn push(node: &Node, stream: &mut WatchStream, id: SedimentreeId, value: u8) {
     node.add_commit(
         id,
         CommitId::new([value; 32]),
@@ -47,7 +48,7 @@ async fn push(node: &Node, stream: &mut StoredUpdates, id: SedimentreeId, value:
     .await
     .expect("push");
     loop {
-        if matches!(next(stream).await, StoredEvent::Item(StoredItem::Commit(commit)) if commit.blob().as_slice() == [value])
+        if matches!(next(stream).await, WatchEvent::Item(StoredItem::Commit(commit)) if commit.blob().as_slice() == [value])
         {
             break;
         }
@@ -62,10 +63,10 @@ async fn empty_loader_discovers_later_peer_and_receives_pushes() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), stream.next())
+        tokio::time::timeout(Duration::from_millis(30), crate::next_data(&mut stream))
             .await
             .is_err()
     );
@@ -126,10 +127,10 @@ async fn fresh_connection_to_same_peer_bypasses_stalled_attempt() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), stream.next())
+        tokio::time::timeout(Duration::from_millis(30), crate::next_data(&mut stream))
             .await
             .is_err()
     );
@@ -151,7 +152,7 @@ async fn arrival_during_backpressured_catchup_is_not_missed() {
     seed(&a, id, 2).await;
     seed(&b, id, 3).await;
     let mut stream = a.load_and_watch(id);
-    assert!(matches!(next(&mut stream).await, StoredEvent::Item(_)));
+    assert!(matches!(next(&mut stream).await, WatchEvent::Item(_)));
     connect(&a, &b).await;
     synced(&mut stream, b.peer_id()).await;
     contains(&a, id, 3).await;
@@ -168,7 +169,11 @@ async fn peer_missing_document_can_publish_it_later_without_reconnecting() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
+    ));
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(WatchEvent::PeerStates { .. }))
     ));
     tokio::time::timeout(Duration::from_secs(1), async {
         while !b.get_subscribers(id).await.contains(&a.peer_id()) {
@@ -177,9 +182,12 @@ async fn peer_missing_document_can_publish_it_later_without_reconnecting() {
     })
     .await
     .expect("subscription even when missing");
-    while let Ok(event) = tokio::time::timeout(Duration::from_millis(30), stream.next()).await {
-        assert!(matches!(event, Some(Ok(StoredEvent::PeerSynced { .. }))));
-    }
+    synced(&mut stream, b.peer_id()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), crate::next_data(&mut stream))
+            .await
+            .is_err()
+    );
     push(&b, &mut stream, id, 1).await;
     contains(&a, id, 1).await;
     a.shutdown();
@@ -193,13 +201,10 @@ async fn closing_one_loader_does_not_stop_another_following_connections() {
     let id = SedimentreeId::new([131; 32]);
     let mut first = a.load_and_watch(id);
     let mut second = a.load_and_watch(id);
-    assert!(matches!(
-        next(&mut first).await,
-        StoredEvent::StorageChecked
-    ));
+    assert!(matches!(next(&mut first).await, WatchEvent::StorageChecked));
     assert!(matches!(
         next(&mut second).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     first.close();
     assert!(first.next().await.is_none());
@@ -220,10 +225,10 @@ async fn closing_loader_stops_syncing_future_connections() {
     let mut stream = a.load_and_watch(id);
     assert!(matches!(
         next(&mut stream).await,
-        StoredEvent::StorageChecked
+        WatchEvent::StorageChecked
     ));
     stream.close();
-    assert!(stream.next().await.is_none());
+    assert!(crate::next_data(&mut stream).await.is_none());
     seed(&b, id, 1).await;
     connect(&a, &b).await;
     tokio::time::sleep(Duration::from_millis(30)).await;

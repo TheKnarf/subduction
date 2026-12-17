@@ -54,6 +54,7 @@ use sedimentree_core::{
 };
 use subduction_core::{
     connection::test_utils::TokioSpawn,
+    effects::config::Config,
     handler::sync::SyncHandler,
     policy::open::OpenPolicy,
     storage::memory::MemoryStorage,
@@ -71,24 +72,15 @@ use subduction_websocket::timeout::FuturesTimerTimeout;
 
 const SYNC_TIMEOUT: CallTimeout = CallTimeout::TimeoutMillis(60_000);
 
+type Cfg = Config<MemoryStorage, OpenPolicy, MemorySigner, FuturesTimerTimeout, TokioSpawn>;
+
 type ProbeSubduction = Arc<
     Subduction<
         'static,
         Sendable,
-        MemoryStorage,
+        Cfg,
         MessageTransport<HttpLongPollTransport>,
-        SyncHandler<
-            Sendable,
-            MemoryStorage,
-            MessageTransport<HttpLongPollTransport>,
-            OpenPolicy,
-            CountLeadingZeroBytes,
-            TokioSpawn,
-        >,
-        OpenPolicy,
-        MemorySigner,
-        FuturesTimerTimeout,
-        TokioSpawn,
+        SyncHandler<Sendable, Cfg, MessageTransport<HttpLongPollTransport>, CountLeadingZeroBytes>,
         CountLeadingZeroBytes,
     >,
 >;

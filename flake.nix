@@ -2,10 +2,17 @@
   description = "subduction";
 
   inputs = {
-    nixpkgs.url = "nixpkgs/nixos-26.05";
+    nixpkgs.url = "nixpkgs/nixos-26.11";
     nixos-unstable.url = "nixpkgs/nixos-unstable-small";
 
-    command-utils.url = "git+https://tangled.org/expede.wtf/nix-command-utils";
+    command-utils = {
+      url = "git+https://tangled.org/expede.wtf/nix-command-utils";
+      inputs = {
+        flake-utils.follows = "flake-utils";
+        nixpkgs.follows = "nixpkgs";
+      };
+    };
+
     flake-utils.url = "github:numtide/flake-utils";
 
     rust-overlay = {
@@ -14,7 +21,7 @@
     };
 
     wasm-bodge-src = {
-      url = "github:alexjg/wasm-bodge/v0.4.0";
+      url = "github:alexjg/wasm-bodge/v0.5.0";
       flake = false;
     };
   };
@@ -114,9 +121,9 @@
 
         wasm-bodge = wasm-bodge-rustPlatform.buildRustPackage {
           pname = "wasm-bodge";
-          version = "0.4.0";
+          version = "0.5.0";
           src = wasm-bodge-src;
-          cargoHash = "sha256-KE/AAkrdQ/tmr1X4Fya9CU/oH8e166qJax2kZ3R6jX0=";
+          cargoHash = "sha256-lNgGxyLcO7yEATlMfjjVXBgmjtXI4l+lFk/yagP7lh0=";
           nativeBuildInputs = [ unstable.cargo-auditable ];
           doCheck = false; # tests require npm/puppeteer infrastructure
         };
@@ -136,7 +143,7 @@
           cargo-flamegraph
           cargo-mutants
           cargo-nextest
-          cargo-release
+          unstable.cargo-release
           cargo-outdated
           cargo-sort
           cargo-udeps
@@ -144,15 +151,16 @@
           # llvmPackages.bintools
           twiggy
           typos
-          unstable.wasm-bindgen-cli
+          wasm-bindgen-cli
           wasm-tools
         ];
 
-        # Pinned to pnpm 10: pnpm 11 stopped reading `pnpm.overrides` from
-        # package.json (the wasm wrapper packages keep their esbuild
-        # override there) and treats ignored build scripts as a hard
-        # error, both of which break `pnpm i` in CI.
-        pnpm = pkgs.pnpm_10;
+        # Must match the `=0.2.x` pin on `wasm-bindgen` in Cargo.toml: the
+        # CLI and the crate must agree on the schema version exactly, so
+        # this can't follow whatever nixpkgs ships.
+        wasm-bindgen-cli = unstable.wasm-bindgen-cli_0_2_121;
+
+        pnpm = pkgs.pnpm_11;
 
         # Built-in command modules from nix-command-utils
         rust = command-utils.rust.${system};
@@ -195,7 +203,7 @@
         jsPackage = key: crate: pkgs.callPackage ./nix/js-package.nix {
           inherit crate key wasm-bodge;
           rustPlatform = js-rustPlatform;
-          wasm-bindgen-cli = unstable.wasm-bindgen-cli;
+          inherit wasm-bindgen-cli;
           nodejs = pkgs.nodejs_24;
           cargoLock = workspaceCargoLock;
         };
@@ -231,7 +239,12 @@
 
             cargoLock = workspaceCargoLock;
 
-            buildInputs = [ pkgs.openssl ];
+            # The 26.11 cargo setup hook exports `AWS_LC_SYS_USE_SYSTEM=1`,
+            # so aws-lc-sys links a system AWS-LC instead of vendoring one.
+            buildInputs = [
+              pkgs.aws-lc
+              pkgs.openssl
+            ];
             nativeBuildInputs = [ pkgs.pkg-config ];
 
             # Nix sources have no `.git`; hand the build script the rev so
@@ -287,7 +300,7 @@
             ]
             ++ format-pkgs
             ++ cargo-installs
-            ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.clang
               pkgs.llvmPackages.libclang
               pkgs.openssl.dev
@@ -299,7 +312,7 @@
             export WORKSPACE_ROOT="$(pwd)"
             export RUSTFMT="${nightly-rustfmt}/bin/rustfmt"
             menu
-          '' + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+          '' + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
             unset PKG_CONFIG_PATH
             export PKG_CONFIG_PATH=${pkgs.openssl.dev}/lib/pkgconfig
 
